@@ -60,6 +60,25 @@ describe('StoryboardModal', () => {
     expect(container.querySelector('.storyboard-overlay')).toBeNull();
   });
 
+  it('offers an edit instead of syncing an empty storyboard when a repeat exceeds the budget', () => {
+    const inner = { ...createAction('repeat', { count: 50 }), children: [createAction('wait', { duration: 0.1 })] };
+    const loop = { ...createAction('repeat', { count: 42 }), children: [inner] };
+    const project = { ...dummyProject, actions: [loop] };
+    const props = { isOpen: true, onClose: vi.fn(), onApply: vi.fn(), onShowBlocks: vi.fn() };
+    act(() => root.render(React.createElement(StoryboardModal, { ...props, project })));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('减少重复次数');
+    expect(container.querySelector('.chapter-card')).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>('.btn-primary')!.click());
+    expect(props.onShowBlocks).toHaveBeenCalledWith(loop.id);
+    expect(props.onClose).toHaveBeenCalledOnce();
+    expect(props.onApply).not.toHaveBeenCalled();
+
+    const corrected = { ...project, actions: [{ ...loop, fields: { count: 2 } }] };
+    act(() => root.render(React.createElement(StoryboardModal, { ...props, project: corrected })));
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelectorAll('.chapter-card')).toHaveLength(2);
+  });
+
   it('renders modal with chapter cards and triggers sync', async () => {
     const onApply = vi.fn();
     const onClose = vi.fn();

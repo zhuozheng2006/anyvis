@@ -78,6 +78,24 @@ describe('smart-marker', () => {
     const hasOriginal = markers.some(m => m.id === 'm1');
     expect(hasOriginal).toBe(true);
   });
+
+  it('uses shot titles in cut markers without exceeding the project label limit', () => {
+    const actions = [' 3.07 一圈 ', '长'.repeat(4000)].map(label => ({
+      ...createAction('sequence', { label }), children: [createAction('wait', { duration: 2 })],
+    }));
+    const markers = generateSmartMarkers({ ...createEmptyProject(), actions }, { mode: 'cuts' });
+    expect(markers[0].label).toBe('镜头 1 (3.07 一圈)');
+    expect(markers[1].label.length).toBeLessThanOrEqual(4000);
+  });
+
+  it('accepts a ten-minute chapter and keeps markers intact on an overlong repeat', () => {
+    const repeat = (count: number) => ({
+      ...createAction('repeat', { count }), children: [createAction('wait', { duration: 120 })],
+    });
+    const config = { mode: 'interval', cadenceSeconds: 10, replaceExisting: true } as const;
+    expect(generateSmartMarkers({ ...baseProject, actions: [repeat(5)] }, config)).toHaveLength(60);
+    expect(generateSmartMarkers({ ...baseProject, actions: [repeat(6)] }, config)).toEqual(baseProject.scene.markers);
+  });
 });
 
  it('uses parallel and repeat timing, ignores unused source audio, and stops at unknown time', () => {

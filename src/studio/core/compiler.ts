@@ -2,7 +2,7 @@ import { createApiCompiler, API_RUNTIME, API_BUILTINS } from './api-compiler.ts'
 import { getApiEntry } from './api-registry.ts';
 import { getBlockDefinition } from './catalog.ts';
 import { compileExpression, RESERVED_SYMBOLS } from './expression.ts';
-import { validateProject } from './project.ts';
+import { expansionError, validateProject } from './project.ts';
 import type { Action, CompileResult, Diagnostic, Project } from './types.ts';
 import { assetPath } from './assets.ts';
 import { PIANO_RUNTIME } from './piano.ts';
@@ -28,6 +28,8 @@ export function compileProject(input: Project | unknown): CompileResult {
   let project: Project;
   try { project = validateProject(input); }
   catch (error) { return { code: '', sourceMap: {}, duration: 0, requiresTrust: false, diagnostics: [{ message: String((error as Error).message), severity: 'error' }] }; }
+  const overBudget = expansionError(project.actions);
+  if (overBudget) return { code: '', sourceMap: {}, duration: null, requiresTrust: false, diagnostics: [overBudget] };
   const lines: string[] = [];
   const sourceMap: Record<number, string> = {};
   const objects = new Map<string, ObjectInfo>();
@@ -43,7 +45,6 @@ export function compileProject(input: Project | unknown): CompileResult {
   if (usesApi) for (const name of API_BUILTINS) { if (name !== '@frame' || project.scene.dimension === '2d') objects.set(name, {kind:'api-value', visible:false}); }
   let requiresTrust = false;
   let uncertainDuration = false;
-  let expanded = 0;
   const emit = (text: string, action?: Action) => {
     lines.push(text);
     if (action) sourceMap[lines.length] = action.id;
@@ -418,7 +419,6 @@ export function compileProject(input: Project | unknown): CompileResult {
     return 0;
   };
   const check = (a: Action) => {
-    if (++expanded > 2000) throw new Error('展开后的步骤超过 2000，请减少重复次数或拆分场景。');
     const definition = getBlockDefinition(a.type)!;
     if (definition.requires3d && project.scene.dimension !== '3d') throw new Error('此积木需要三维场景，请在场景设置中切换到三维。');
   };
@@ -459,7 +459,10 @@ export function compileProject(input: Project | unknown): CompileResult {
         }
         if (a.type === 'sequence') { total += run(a.children ?? []); if (total > 600) throw new Error('单个场景超过 10 分钟，请拆分为多个项目。'); continue; }
         if (a.type === 'repeat') {
-          for (let i = 0; i < num(a, 'count'); i++) { total += run(a.children ?? []); if (total > 600 || expanded > 2000) throw new Error('重复后超出场景预算（10 分钟 / 2000 步骤），请减少重复次数。'); }
+          for (let i = 0; i < num(a, 'count'); i++) {
+            total += run(a.children ?? []);
+            if (total > 600) throw new Error('重复后超出场景预算（10 分钟），请减少重复次数。');
+          }
           continue;
         }
         if (a.type === 'parallel') {

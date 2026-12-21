@@ -1,5 +1,6 @@
 import type { Project, TimelineMarker } from './core/types';
 import { timelineClips } from './authoring';
+import { timelineTitle } from './timeline-navigation';
 import { estimateProjectDuration } from './storyboard';
 
 export type SmartMarkerMode = 'speech' | 'beat' | 'cuts' | 'interval';
@@ -33,6 +34,9 @@ export function generateSmartMarkers(project: Project, config: SmartMarkerConfig
   const color = config.color || '#fbbf24';
   const prefix = config.labelPrefix?.trim() || getDefaultPrefix(config.mode);
   const totalDuration = estimateProjectDuration(project);
+  // Overlong drafts are still editable. Do not allocate markers for tens of
+  // thousands of seconds before the user can shorten a repeat.
+  if (totalDuration === null || totalDuration > 600) return [...(project.scene.markers || [])];
   const items: MarkerPreviewItem[] = [];
 
   if (config.mode === 'speech') {
@@ -75,7 +79,8 @@ export function generateSmartMarkers(project: Project, config: SmartMarkerConfig
       if (clip.start === null) break;
       const action = clip.action;
       const snapped = Number((Math.round(clip.start * fps) / fps).toFixed(4));
-      const actionName = String(action.fields.name || action.fields.target || action.type);
+      const actionName = action.type === 'sequence' ? timelineTitle(action)
+        : String(action.fields.name || action.fields.target || action.type);
       // Declarations at the same instant share one marker.
       if (!items.some(item => item.time === snapped)) items.push({
         time: snapped, label: `${prefix} ${cutIndex++} (${actionName})`, color,
@@ -102,7 +107,7 @@ export function generateSmartMarkers(project: Project, config: SmartMarkerConfig
   const newMarkers: TimelineMarker[] = items.map(item => ({
     id: `m_${crypto.randomUUID().slice(0, 8)}`,
     time: item.time,
-    label: item.label,
+    label: item.label.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''),
     color: item.color,
   }));
 

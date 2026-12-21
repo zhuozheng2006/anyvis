@@ -3,6 +3,7 @@ const api = window.anyvisDesktop;
 const $ = id => document.getElementById(id);
 let busy = false; let initialized = false;
 async function refresh() {
+  if (document.hidden) return;
   try {
     const state = await api.status();
     if (!initialized) { $('python').value = state.pythonPath || ''; initialized = true; }
@@ -21,6 +22,11 @@ $('browse').addEventListener('click', () => perform(async () => { const value = 
 $('save').addEventListener('click', () => perform(() => api.save($('python').value)));
 $('retry').addEventListener('click', () => perform(() => api.retry()));
 $('editor').addEventListener('click', () => perform(() => api.editor()));
-refresh();
-const poll = setInterval(() => { if (!busy) refresh(); }, 1200);
-window.addEventListener('pagehide', () => clearInterval(poll), { once: true });
+const update = () => { if (!busy) refresh(); };
+update();
+const poll = setInterval(update, 1200);
+document.addEventListener('visibilitychange', update);
+window.addEventListener('pagehide', () => {
+  clearInterval(poll);
+  document.removeEventListener('visibilitychange', update);
+}, { once: true });

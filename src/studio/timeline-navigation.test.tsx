@@ -38,6 +38,24 @@ function mount(canPlay = false) {
   return { project: () => latest };
 }
 
+it('offers a jump to the over-budget repeat without mounting the editor and recovers after an edit', () => {
+  const inner = { ...createAction('repeat', { count: 50 }), children: [createAction('wait', { duration: 0.1 })] };
+  const loop = { ...createAction('repeat', { count: 42 }), children: [inner] };
+  const project = { ...createEmptyProject(), actions: [loop] };
+  const props = { selectedId: null, time: 0, onChange: vi.fn(), onSelect: vi.fn(), onShowBlocks: vi.fn(), onSeek: vi.fn(), onError: vi.fn() };
+  act(() => root.render(<Timeline {...props} project={project} />));
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('减少重复次数');
+  expect(host.querySelector('.timeline-editor')).toBeNull();
+  act(() => host.querySelector<HTMLButtonElement>('.tl-budget-error button')!.click());
+  expect(props.onShowBlocks).toHaveBeenCalledWith(loop.id);
+  expect(props.onChange).not.toHaveBeenCalled();
+
+  const corrected = { ...project, actions: [{ ...loop, fields: { count: 2 } }] };
+  act(() => root.render(<Timeline {...props} project={corrected} />));
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(host.querySelector('.timeline-editor')).not.toBeNull();
+});
+
 it.each([false, true])('uses a selected time for markers and splitting with preview available=%s', canPlay => {
   const state = mount(canPlay);
   act(() => { editorCallbacks.onClickTimeArea(1.5); });

@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Blockly from 'blockly/core';
+import { readFileSync } from 'node:fs';
 import { createAction } from '../core/catalog';
-import { createEmptyProject } from '../core/project';
+import { createEmptyProject, validateProject } from '../core/project';
+import { compileProject } from '../core/compiler';
+import { revisionOf } from '../render-revision';
+import { projectHistory } from '../project-history';
 import type { Action, Project } from '../core/types';
+import { revealBlock } from './reveal-block';
 import {
   detachedBlockCount, loadProjectWorkspace, releaseReferenceNames,
-  saveWorkspace, workspaceToActions,
+  saveWorkspace, setObjectPresentation, workspaceToActions,
 } from './model';
 
 const workspaces: Blockly.WorkspaceSvg[] = [];
@@ -123,5 +128,96 @@ describe('rendered Blockly project loading', () => {
     expect(detachedBlockCount(restored)).toBe(1);
     expect(restored.getBlockById(draft.id)?.getFieldValue('duration')).toBe(7.25);
     expect(workspaceToActions(restored)).toEqual(original.actions);
+  });
+});
+
+describe('timeline to Blockly navigation', () => {
+  it('opens only shot 3.07 and focuses its caption without modifying the chapter or creating an edit', async () => {
+    const project = validateProject(JSON.parse(readFileSync('examples/geometry-topology/codex/chapter-03.anyvis.json', 'utf8')));
+    const compiled = compileProject(project);
+    expect(compiled.duration).toBeCloseTo(300);
+    const ws = inject();
+    setObjectPresentation(ws, true);
+    loadProjectWorkspace(project, ws);
+    const shot = project.actions[6];
+    expect(shot.children).toHaveLength(28);
+    const target = ws.getBlockById(shot.children!.find(a => a.fields.name === 'c3s7_文2')!.id)!;
+    expect(target.getFieldValue('text')).toBe('一圈为什么不能变成两圈？');
+    const edits: string[] = [];
+    ws.addChangeListener(event => { if (!event.isUiEvent || event.type === Blockly.Events.SELECTED) edits.push(event.type); });
+    const rendered = vi.spyOn(ws, 'render');
+    const scroll = vi.spyOn(ws, 'scroll').mockImplementation(() => {});
+    await revealBlock(ws, target.id, false, () => true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ws.getBlockById(shot.id)?.isCollapsed()).toBe(false);
+    expect(project.actions.filter(a => a !== shot).every(a => ws.getBlockById(a.id)?.isCollapsed())).toBe(true);
+    expect(Blockly.getFocusManager().getFocusedNode()).toBe(target);
+    expect(target.getSvgRoot().matches('.blocklySelected.blocklyHighlighted')).toBe(true);
+    expect(rendered).toHaveBeenCalledOnce();
+    expect(scroll).toHaveBeenCalled();
+    expect(edits).toEqual([]);
+    expect(ws.getUndoStack()).toHaveLength(0);
+    const actions = workspaceToActions(ws, project.actions);
+    const next = { ...project, actions, workspace: saveWorkspace(ws, actions) };
+    expect(actions).toBe(project.actions);
+    expect(revisionOf(next)).toBe(revisionOf(project));
+    expect(compileProject(next)).toEqual(compiled);
+    const history = projectHistory({ past: [], present: project, future: [] }, { type: 'edit', value: next });
+    expect(history.past).toHaveLength(0);
+  });
+
+  it('keeps the actual action tree and revision across nested explicit branches and reveals all folded ancestors', async () => {
+    const target = createAction('wait', { duration: 2 });
+    const inner = { ...createAction('sequence', { label: '内层' }), children: [target] };
+    const parallel = { ...createAction('parallel'), branches: [[inner], [createAction('wait')]] };
+    const outer = { ...createAction('sequence', { label: '外层' }), children: [parallel] };
+    const project = validateProject({ ...createEmptyProject(), actions: [outer] });
+    const ws = inject();
+    loadProjectWorkspace(project, ws);
+    expect(ws.getBlockById(inner.id)?.isCollapsed()).toBe(true);
+    await revealBlock(ws, target.id, false, () => true);
+    expect(ws.getBlockById(inner.id)?.isCollapsed()).toBe(false);
+    expect(ws.getBlockById(outer.id)?.isCollapsed()).toBe(false);
+    expect(Blockly.getFocusManager().getFocusedNode()).toBe(ws.getBlockById(target.id));
+    expect(workspaceToActions(ws, project.actions)).toBe(project.actions);
+    expect(workspaceToActions(ws)).not.toEqual(project.actions);
+    ws.getBlockById(target.id)!.setFieldValue(3, 'duration');
+    const changed = workspaceToActions(ws, project.actions);
+    expect(changed[0].children![0].branches![0][0].children![0].fields.duration).toBe(3);
+    expect(revisionOf({ ...project, actions: changed })).not.toBe(revisionOf(project));
+  });
+
+  it('anchors an oversized chapter at its heading and ignores stale requests after rendering', async () => {
+    const ws = inject();
+    const project = { ...createEmptyProject(), actions: [createAction('wait'), createAction('sequence')] };
+    loadProjectWorkspace(project, ws);
+    const target = ws.getBlockById(project.actions[1].id)!;
+    const scroll = vi.spyOn(ws, 'scroll').mockImplementation(() => {});
+    vi.spyOn(ws, 'getMetrics').mockReturnValue({ ...ws.getMetrics(), viewWidth: 700, viewHeight: 400 });
+    target.height = 1500;
+    target.width = 200;
+    const { x, y } = target.getRelativeToSurfaceXY();
+    await revealBlock(ws, target.id, false, () => true);
+    expect(scroll).toHaveBeenLastCalledWith(350 - (100 + x) * ws.scale, 16 - y * ws.scale);
+    scroll.mockClear();
+    let active = true;
+    const late = revealBlock(ws, project.actions[0].id, false, () => active);
+    active = false;
+    await late;
+    expect(Blockly.getFocusManager().getFocusedNode()).toBe(target);
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it('preserves empty explicit branches on navigation and detects a real added child', () => {
+    const project = validateProject({ ...createEmptyProject(), actions: [{ ...createAction('parallel'), branches: [] }] });
+    const ws = inject();
+    loadProjectWorkspace(project, ws);
+    expect(workspaceToActions(ws, project.actions)).toBe(project.actions);
+    const child = ws.newBlock('anyvis2_wait');
+    child.initSvg();
+    ws.getBlockById(project.actions[0].id)!.getInput('BODY')!.connection!.connect(child.previousConnection!);
+    const changed = workspaceToActions(ws, project.actions);
+    expect(changed[0].children?.[0].id).toBe(child.id);
+    expect(changed[0].branches).toBeUndefined();
   });
 });

@@ -546,8 +546,8 @@ export const ActionInspector: React.FC<ActionInspectorProps> = ({
 
     const isMathTex = isMathTexField(action.type, field.name);
 
-    // 6. Multiline
-    if (field.type === 'multiline') {
+    // Text inputs strip hard line breaks from imported captions.
+    if (field.type === 'multiline' || (field.type === 'text' && field.name === 'text' && /[\r\n]/.test(String(currentVal ?? '')))) {
       return (
         <div className="ai-fields-multiline-wrapper">
           <textarea

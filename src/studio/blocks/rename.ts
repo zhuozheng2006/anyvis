@@ -1,6 +1,7 @@
 import { getBlockDefinition } from '../core/catalog';
 import { RESERVED_SYMBOLS } from '../core/expression';
 import type { Action, FieldValue, Project } from '../core/types';
+import { isStudioWorkspace, PREFIX, preserveWorkspace, visitDrafts } from './workspace-state';
 
 export interface RenamePatch { blockId: string; field: string; value: FieldValue }
 
@@ -64,19 +65,41 @@ export function planObjectRename(actions: Action[], actionId: string, candidate:
   return patches;
 }
 
+function groupChanges(patches: RenamePatch[]) {
+  const changes = new Map<string, Record<string, FieldValue>>();
+  for (const patch of patches) changes.set(patch.blockId, { ...changes.get(patch.blockId), [patch.field]: patch.value });
+  return changes;
+}
+
 /** Used by the property inspector and AI edits; the caller owns undo history. */
 export function renameProjectObject(project: Project, actionId: string, name: string): Project {
   const patches = planObjectRename(project.actions, actionId, name);
   if (!patches.length) return project;
-  const changes = new Map<string, Record<string, FieldValue>>();
-  for (const patch of patches) changes.set(patch.blockId, { ...changes.get(patch.blockId), [patch.field]: patch.value });
+  const changes = groupChanges(patches);
   const apply = (actions: Action[]): Action[] => actions.map((action) => ({
     ...action,
     ...(changes.has(action.id) ? { fields: { ...action.fields, ...changes.get(action.id)! } } : {}),
     ...(action.children ? { children: apply(action.children) } : {}),
     ...(action.branches ? { branches: action.branches.map(apply) } : {}),
   }));
-  const updated = { ...project, actions: apply(project.actions) };
-  delete updated.workspace;
+  const updated = preserveWorkspace(project, { ...project, workspace: undefined, actions: apply(project.actions) });
+  if (!isStudioWorkspace(updated.workspace)) return updated;
+  // Keep references in disabled and detached stacks in sync with the inspector.
+  // Plan these separately so a draft can never overwrite an executable field.
+  const source = flatten(project.actions).find(action => action.id === actionId)!;
+  const drafts: Action[] = [];
+  visitDrafts(updated.workspace.blockly, block => {
+    if (!block.id || block.id === source.id || typeof block.type !== 'string' || !block.type.startsWith(PREFIX)) return;
+    drafts.push({ id: block.id, type: block.type.slice(PREFIX.length), fields: block.fields ?? {} });
+  });
+  if (!drafts.length) return updated;
+  const draftChanges = groupChanges(planObjectRename([source, ...drafts], actionId, name).filter(patch => patch.blockId !== actionId));
+  if (draftChanges.size) {
+    const blockly = JSON.parse(JSON.stringify(updated.workspace.blockly));
+    visitDrafts(blockly, block => {
+      if (block.id && draftChanges.has(block.id)) block.fields = { ...block.fields, ...draftChanges.get(block.id) };
+    });
+    return { ...updated, workspace: { ...updated.workspace, blockly } };
+  }
   return updated;
 }

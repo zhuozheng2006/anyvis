@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Bookmark, Edit2, Sparkles, Trash2 } from 'lucide-react';
 import type { Project, TimelineMarker } from './core/types';
-import { timecode } from './Timeline';
+import { markerTimecode, timecode } from './timeline-time';
 import './timeline-marker-bar.css';
 
 export function addMarker(project: Project, time: number, label?: string): { project: Project; marker: TimelineMarker } {
@@ -149,6 +149,7 @@ export const TimelineMarkerBar: React.FC<TimelineMarkerBarProps> = ({
         {markers.map(m => {
           const isNearPlayhead = Math.abs(m.time - currentTime) < 1 / safeFps + 1e-4;
           const isEditing = editingId === m.id;
+          const stamp = timecode(m.time, safeFps);
 
           return (
             <div
@@ -156,10 +157,10 @@ export const TimelineMarkerBar: React.FC<TimelineMarkerBarProps> = ({
               className={`tmb-pill ${isNearPlayhead ? 'tmb-pill-active' : ''}`}
               style={{ '--marker-color': m.color || '#fbbf24' } as React.CSSProperties}
               onClick={() => onSeek(m.time)}
-              title={`点击跳转至 ${timecode(m.time, safeFps)} · 双击重命名`}
+              title={`点击跳转至 ${stamp} · 双击重命名`}
             >
               <span className="tmb-diamond" />
-              <span className="tmb-timecode">{timecode(m.time, safeFps).slice(3)}</span>
+              <span className="tmb-timecode">{markerTimecode(m.time, safeFps)}</span>
               {isEditing ? (
                 <input
                   type="text"

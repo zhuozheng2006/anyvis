@@ -1,8 +1,10 @@
 import { getBlockDefinition } from './catalog.ts';
 import type { Action, Project, TimelineMarker } from './types.ts';
 import { validateAssets } from './assets.ts';
+import { MAX_PROJECT_ID_LENGTH } from './protocol.ts';
 export const MAX_PROJECT_ACTIONS = 500;
 export const MAX_ACTION_DEPTH = 12;
+export const MAX_EXPANDED_ACTIONS = 2000;
 export const DEFAULT_SCENE: Project['scene'] = { dimension: '2d', background: '#0B1020', width: 1920, height: 1080, fps: 30 };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -24,10 +26,43 @@ function validateMarkers(value: unknown): TimelineMarker[] {
 export function createEmptyProject(): Project {
   return { schemaVersion: 2, id: crypto.randomUUID(), name: '未命名动画', scene: { ...DEFAULT_SCENE }, actions: [] };
 }
+
+/** Check execution cost without unfolding any repeats. Keep this separate from
+ * schema validation so an over-budget draft can still be opened and repaired. */
+export function expansionError(actions: Action[]) {
+  let remaining = MAX_EXPANDED_ACTIONS;
+  let repeatId: string | undefined;
+  const visit = (items: Action[], copies: number): string | undefined => {
+    for (const action of items) {
+      // A container is itself one step per visit. Only its body is multiplied.
+      if (copies > remaining) return repeatId ?? action.id;
+      remaining -= copies;
+      if (action.children?.length) {
+        const count = action.type === 'repeat' ? Number(action.fields.count) : 1;
+        if (!Number.isSafeInteger(count) || count < 1) return action.id;
+        // If a later sibling tips us over the limit, point to the most recent
+        // outer repeat the author can reduce, not an unrelated trailing action.
+        if (copies === 1 && count > 1) repeatId = action.id;
+        const failed = visit(action.children, copies * count);
+        if (failed) return failed;
+      }
+      for (const branch of action.branches ?? []) {
+        const failed = visit(branch, copies);
+        if (failed) return failed;
+      }
+    }
+  };
+  const blockId = visit(actions, 1);
+  if (blockId) return {
+    blockId, severity: 'error' as const,
+    message: `展开后的步骤超过 ${MAX_EXPANDED_ACTIONS}，请减少重复次数或拆分场景。`,
+  };
+}
+
 export function validateProject(value: unknown): Project {
   if (!record(value) || value.schemaVersion !== 2) fail('项目格式不兼容，请打开 AnyVis v0.2 项目。旧原型文件请先保留备份。');
   const p = value as Record<string, unknown>;
-  if (typeof p.id !== 'string' || !p.id || p.id.length > 128) fail('项目需要有效 ID。');
+  if (typeof p.id !== 'string' || !p.id || p.id.length > MAX_PROJECT_ID_LENGTH) fail('项目需要有效 ID。');
   if (typeof p.name !== 'string' || !p.name.trim() || p.name.length > 120) fail('项目名称需要 1–120 个字符。');
   if (!record(p.scene)) fail('项目缺少场景设置。');
   const scene = p.scene as Record<string, unknown>;

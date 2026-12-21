@@ -1,5 +1,7 @@
+import { preserveWorkspace } from './blocks/workspace-state';
 import { createAction, getBlockDefinition } from './core/catalog';
 import { compileProject } from './core/compiler';
+import { expansionError } from './core/project';
 import type { Action, Project } from './core/types';
 import { actionDuration, appendAction, timelineClips, updateAction, type TimelineClip } from './authoring';
 
@@ -22,6 +24,7 @@ export function committedClipRange(
   return { start: snappedStart, end: snappedStart + (end - start) };
 }
 export function audioClips(project: Project): AudioClip[] {
+  if (expansionError(project.actions)) return [];
   const clips: AudioClip[] = [], active = new Map<string, AudioClip>();
   const counts = new Map<string, number>();
   const walk = (actions: Action[], origin: number | null, nested = false): number | null => {
@@ -39,8 +42,9 @@ export function audioClips(project: Project): AudioClip[] {
         const name = String(action.fields.target), clip = active.get(name);
         if (clip) { clip.stop = cursor; active.delete(name); }
       } else if (action.type === 'sequence' || action.type === 'api_context' || action.type === 'repeat') {
+        if (!action.children?.length) continue;
         const count = action.type === 'repeat' ? Number(action.fields.count) : 1;
-        for (let i = 0; i < Math.min(2000, count); i++) cursor = walk(action.children || [], cursor, true);
+        for (let i = 0; i < count; i++) cursor = walk(action.children, cursor, true);
         continue;
       }
       const duration = actionDuration(action);
@@ -74,7 +78,7 @@ export function checkedEdit(before: Project, after: Project): Project {
   const existing = new Set(compileProject(before).diagnostics.filter(d => d.severity === 'error').map(d => `${d.blockId}:${d.message}`));
   const added = compileProject(after).diagnostics.find(d => d.severity === 'error' && !existing.has(`${d.blockId}:${d.message}`));
   if (added) throw Error(added.message);
-  return after;
+  return preserveWorkspace(before, after);
 }
 
 /** Cut the audible range into two independently editable cues, sharing the source. */

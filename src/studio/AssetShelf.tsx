@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { MediaAsset, Project } from './core/types';
 import { uploadAsset } from './api';
 import { createAction, getBlockDefinition } from './core/catalog';
 import { appendAction, flattenActions } from './authoring';
 import { validateProject } from './core/project';
 import { checkedEdit } from './timeline-model';
+import { assetVolumes, bundleCapacity, checkAssetAddition, downloadProjectPart, preflightAsset } from './media-bundle';
 import './media-assets.css';
 
 function sanitizeAssetActionName(name: string, fallback = '图片'): string {
@@ -21,8 +22,33 @@ export interface AssetShelfProps {
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+// Never show space for a second 64 MiB original when ZIP headers already use
+// part of that space. Round usage up and remaining capacity down.
+function formatCapacity(bytes: number, remaining = false): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const unit = bytes < 1024 ** 2 ? 1024 : 1024 ** 2;
+  const hundredths = (remaining ? Math.floor : Math.ceil)(bytes * 100 / unit);
+  return `${(hundredths / 100).toFixed(2)} ${unit === 1024 ? 'KiB' : 'MiB'}`;
+}
+
+/** Detached and disabled blocks are saved only in the Blockly snapshot. */
+function referencedAssets(project: Project) {
+  const used = new Set<string>();
+  const pending: unknown[] = [project.actions, project.workspace];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== 'object') continue;
+    const block = node as { type?: string; fields?: { asset?: string } };
+    if (block.fields?.asset && /^(anyvis2_)?(audio_play|image_asset)$/.test(block.type || '')) {
+      used.add(block.fields.asset);
+    }
+    for (const value of Object.values(node)) if (value && typeof value === 'object') pending.push(value);
+  }
+  return used;
 }
 
 export const AssetShelf: React.FC<AssetShelfProps> = ({
@@ -36,7 +62,11 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const uploadPending = useRef(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [relinked, setRelinked] = useState<MediaAsset | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [partPending, setPartPending] = useState<number | null>(null);
+  const capacity = useMemo(() => bundleCapacity(project), [project]);
+  const used = useMemo(() => referencedAssets(project), [project]);
 
   // Track component mount status to avoid state updates on unmounted component
   const isMountedRef = useRef(true);
@@ -61,24 +91,58 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
     setUploadError(message);
     onErrorRef.current(message);
   };
-  const commitProject = (next: Project) => {
+  const commitProject = (next: Project, addingAsset = false) => {
     const validated = checkedEdit(projectRef.current, validateProject(next));
+    if (addingAsset) checkAssetAddition(validated);
     onProjectChangeRef.current(validated);
     setUploadError(null);
+    setRelinked(null);
   };
-  const openFileChooser = () => { if (!uploadPending.current) fileInputRef.current?.click(); };
+  const openFileChooser = () => { if (!uploadPending.current && partPending === null) fileInputRef.current?.click(); };
 
   const assets = project.assets || [];
   const imageAssets = assets.filter(a => a.kind === 'image');
   const audioAssets = assets.filter(a => a.kind === 'audio');
 
+  const removeButton = (asset: MediaAsset) => {
+    const inUse = used.has(asset.id);
+    return <button type="button" className="om-asset-remove"
+      disabled={inUse || isUploading || partPending !== null}
+      title={inUse ? '已有积木或草稿引用此素材' : '仅从当前作品移除，可撤销，不影响其他作品'}
+      aria-label={inUse ? `${asset.name} 正由积木或草稿使用` : `从作品移除 ${asset.name}`}
+      onClick={() => {
+        try {
+          const current = projectRef.current;
+          if (referencedAssets(current).has(asset.id)) throw Error('已有积木或草稿引用此素材。');
+          // Never delete a shared original from the service or break undo.
+          commitProject({ ...current, assets: current.assets?.filter(item => item.id !== asset.id) });
+        } catch (error) { reportError(error); }
+      }}>{inUse ? '使用中' : '移除'}</button>;
+  };
+
+  const savePart = async (index: number) => {
+    if (partPending !== null || uploadPending.current) return;
+    setPartPending(index);
+    setUploadError(null);
+    try {
+      await downloadProjectPart(project, index);
+    } catch (error) {
+      if (isMountedRef.current && projectRef.current.id === project.id) reportError(error);
+    } finally {
+      if (isMountedRef.current) setPartPending(null);
+    }
+  };
+
   const handleFileUpload = async (file: File) => {
-    if (uploadPending.current) return;
+    if (uploadPending.current || partPending !== null) return;
     uploadPending.current = true;
     const targetProjectId = projectRef.current.id;
     setIsUploading(true);
     setUploadError(null);
+    setRelinked(null);
     try {
+      await preflightAsset(projectRef.current, file);
+      if (!isMountedRef.current || projectRef.current.id !== targetProjectId) return;
       const uploadedAsset = await uploadAsset(file);
 
       // Guard: do not update if unmounted or if user switched projects during upload
@@ -88,9 +152,15 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
       // Merge into the latest project snapshot via ref
       const latestProject = projectRef.current;
       const currentAssets = latestProject.assets || [];
-      const exists = currentAssets.some(a => a.id === uploadedAsset.id);
-      const nextAssets = exists
-        ? currentAssets.map(a => (a.id === uploadedAsset.id ? uploadedAsset : a))
+      const existing = currentAssets.find(a => a.id === uploadedAsset.id);
+      if (existing && bundleCapacity(latestProject).remaining <= 0) {
+        // Restoring a missing original in a full legacy project only fills the
+        // service cache. Keep the existing manifest and avoid adding an image.
+        setRelinked(existing);
+        return;
+      }
+      const nextAssets = existing
+        ? currentAssets.map(a => (a.id === uploadedAsset.id ? { ...uploadedAsset, name: a.name } : a))
         : [...currentAssets, uploadedAsset];
 
       let nextProject: Project = {
@@ -107,12 +177,12 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
           appear: 'none'
         });
         nextProject = { ...pWithImg, actions: [action, ...pWithImg.actions.filter(a => a.id !== action.id)] };
-        commitProject(nextProject);
+        commitProject(nextProject, true);
         if (onSelectObject) onSelectObject(action.id);
         if (onClose) onClose();
       } else {
         // Audio asset saved to project.assets; user can add to track via button
-        commitProject(nextProject);
+        commitProject(nextProject, true);
       }
     } catch (err: unknown) {
       if (!isMountedRef.current || projectRef.current.id !== targetProjectId) return;
@@ -237,13 +307,32 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
             type="button"
             className="om-asset-upload-btn"
             onClick={openFileChooser}
-            disabled={isUploading}
+            disabled={isUploading || partPending !== null}
             aria-label="上传新素材"
           >
             {isUploading ? '正在上传...' : '+ 上传素材'}
           </button>
         </div>
       </div>
+
+      <div className="om-asset-capacity" role="status" title={`素材、项目文件和 ZIP 包头合计 ${capacity.bytes} 字节`}>
+        <span>单卷备份 {formatCapacity(capacity.bytes)} / 128 MiB</span>
+        <span>{capacity.remaining >= 0 ? `剩余 ${formatCapacity(capacity.remaining, true)}` : `超出 ${formatCapacity(-capacity.remaining)}`}</span>
+      </div>
+      {capacity.projectTooLarge && <div className="om-asset-error-banner">项目文件本身超过 8 MB，请先拆分场景。</div>}
+      {relinked && <div className="om-asset-capacity" role="status">已重新关联“{relinked.name}”原件，作品内容保持不变。</div>}
+      {capacity.remaining < 0 && !capacity.projectTooLarge && assets.length > 0 && (
+        <section className="om-asset-volumes" aria-label="分卷备份">
+          <strong>分卷备份</strong> · 请逐个下载全部 ZIP。恢复时在“打开项目文件”中一起选中所有卷，单卷无法恢复作品。
+          <div>{[[], ...assetVolumes(project)].map((volume, index) => (
+            <button type="button" key={index} disabled={isUploading || partPending !== null}
+              onClick={() => void savePart(index)}
+              title={index ? volume.map(a => a.name).join('、') : '完整项目清单及可生成的 Python 源码'}>
+              {partPending === index ? '正在打包…' : index ? `下载素材卷 ${index}` : '下载主卷'}
+            </button>
+          ))}</div>
+        </section>
+      )}
 
       {/* Error message banner */}
       {uploadError && (
@@ -271,7 +360,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
         onDrop={handleDrop}
         onClick={openFileChooser}
         role="button"
-        aria-disabled={isUploading}
+        aria-disabled={isUploading || partPending !== null}
         onKeyDown={event => {
           if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openFileChooser(); }
         }}
@@ -280,7 +369,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
       >
         <div className="om-asset-dropzone-icon">📁</div>
         <div className="om-asset-dropzone-text">点击或拖拽图片 (PNG/SVG/JPG) 或配音 (MP3/WAV) 到此处上传</div>
-        <div className="om-asset-dropzone-sub">单文件最大 64MB · 上传图片自动作为对象创建</div>
+        <div className="om-asset-dropzone-sub">单文件最多 64 MiB · 上传图片自动创建对象 · 移除仅影响本作品，可撤销</div>
       </div>
 
       {/* Content area */}
@@ -293,6 +382,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
                 <div key={img.id} className="om-asset-card" data-testid={`asset-card-${img.id}`}>
                   <div className="om-asset-preview-box">
                     <img
+                      key={relinked?.id === img.id ? 'restored' : 'original'}
                       src={`/api/assets/${encodeURIComponent(img.id)}/file`}
                       alt={img.name}
                       className="om-asset-img"
@@ -316,6 +406,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
                     >
                       + 作为新对象添加
                     </button>
+                    {removeButton(img)}
                   </div>
                 </div>
               ))}
@@ -341,6 +432,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
                   </div>
                   <div className="om-asset-audio-controls">
                     <audio
+                      key={relinked?.id === aud.id ? 'restored' : 'original'}
                       controls
                       src={`/api/assets/${encodeURIComponent(aud.id)}/file`}
                       preload="metadata"
@@ -356,6 +448,7 @@ export const AssetShelf: React.FC<AssetShelfProps> = ({
                   >
                     {(aud.duration || 0) > 600 ? '+ 加入前 10 分钟' : '+ 加入音轨'}
                   </button>
+                  {removeButton(aud)}
                 </div>
               ))}
             </div>

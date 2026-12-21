@@ -288,3 +288,37 @@
   border-top: 1px solid #1e293b;
   background: #0f172a;
 }
+
+.storyboard-budget-error {
+  max-width: 480px;
+}
+
+.storyboard-budget-error .storyboard-footer {
+  justify-content: flex-end;
+}
+
+.storyboard-modal .btn-primary,
+.storyboard-modal .btn-secondary {
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 8px 14px;
+  font-size: 0.82rem;
+  color: #f1f5f9;
+  background: #1e293b;
+  cursor: pointer;
+}
+
+.storyboard-modal .btn-secondary:hover {
+  background: #334155;
+}
+
+.storyboard-modal .btn-primary {
+  color: #fff;
+  background: #0369a1;
+  border-color: #38bdf8;
+  font-weight: 600;
+}
+
+.storyboard-modal .btn-primary:hover {
+  background: #075985;
+}

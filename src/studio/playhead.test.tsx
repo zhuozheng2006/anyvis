@@ -60,10 +60,10 @@ async function metadata(duration = 2) {
 }
 
 function mockRender(url: string) {
-  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string, request?: RequestInit) => {
     if (path === '/api/health') return Response.json({ available: true, authoringProtocol: AUTHORING_PROTOCOL });
     if (path === '/api/session') return Response.json({ token: 'test' });
-    if (path === '/api/render') return Response.json({ id: 'rendered', status: 'done', videoUrl: url });
+    if (path === '/api/render') return Response.json({ id: 'rendered', status: 'done', videoUrl: url, revision: JSON.parse(String(request?.body)).revision });
     throw new Error(`Unexpected request: ${path}`);
   }));
 }
@@ -200,4 +200,85 @@ it('uses the actual stopped frame when pause follows the last periodic update', 
     video.dispatchEvent(new Event('pause'));
   });
   expect(timecode()).toBe('00:00:21');
+});
+
+it.each([
+  { id: 'old', status:'queued', revision:'wrong-revision' },
+  { id: '', status:'queued' },
+  { id: 'broken', status:'done' },
+  { id: 'unknown', status:'submitted' },
+])('ends a malformed current render request and permits a retry ($id)', async invalid => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/api/health') return Response.json({ available: true, authoringProtocol: AUTHORING_PROTOCOL });
+    if (url === '/api/session') return Response.json({ token:'test' });
+    return Response.json({ revision: revisionOf(readCurrent()!), ...invalid });
+  }));
+  await mount();
+  await renderPreview();
+  expect(host.querySelector<HTMLButtonElement>('.preview-button')!.disabled).toBe(false);
+  expect(host.querySelector('.diagnostic-list')?.textContent).toContain('重试');
+  mockRender('/retry.mp4');
+  await renderPreview();
+  expect(host.querySelector('video')?.getAttribute('src')).toBe('/retry.mp4');
+});
+
+it.each(['preview', 'final'] as const)('reuses the current %s when auto preview is enabled and renders the next edit', async quality => {
+  mockRender('/edited.mp4');
+  preview.mockReturnValue({ url: '/current.mp4', revision: revisionOf(readCurrent()!), quality, format: 'mp4' });
+  await mount();
+  const auto = host.querySelector<HTMLInputElement>('.auto-preview input')!;
+  await act(async () => auto.click());
+  const renders = () => vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/render');
+  vi.useFakeTimers();
+  try {
+    await act(async () => auto.click());
+    await act(async () => { seekFromRuler(2); await vi.advanceTimersByTimeAsync(1600); });
+    expect(renders()).toHaveLength(0);
+    expect(host.querySelector('video')!.getAttribute('src')).toBe('/current.mp4');
+    await act(async () => button('等待').click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(renders()).toHaveLength(1);
+    expect(host.querySelector('video')!.getAttribute('src')).toBe('/edited.mp4');
+  } finally { vi.useRealTimers(); }
+});
+
+it('rejects a polling response for a different job even at the same revision', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url === '/api/health') return Response.json({ available: true, authoringProtocol: AUTHORING_PROTOCOL });
+    if (url === '/api/session') return Response.json({ token: 'test' });
+    const revision = revisionOf(readCurrent()!);
+    if (url === '/api/render') return Response.json({ id: 'live', status: 'queued', revision });
+    if (url === '/api/jobs/live') return Response.json({ id: 'other', status: 'done', revision, videoUrl: '/wrong.mp4' });
+    throw Error('unexpected request ' + url);
+  }));
+  await mount();
+  vi.useFakeTimers();
+  try {
+    await renderPreview();
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(host.querySelector('video')).toBeNull();
+    expect(host.querySelector('.diagnostic-list')?.textContent).toContain('重试');
+    expect(host.querySelector<HTMLButtonElement>('.preview-button')!.disabled).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
+it('reprobes the runtime on manual checks, keeps the playhead and clears the obsolete environment error', async () => {
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (url:string, opts:RequestInit={}) => {
+    if (url==='/api/session') return Response.json({token:'test'});
+    if (url==='/api/health') {
+      requests.push(opts.method || 'GET');
+      return Response.json({available:opts.method==='POST',authoringProtocol:AUTHORING_PROTOCOL});
+    }
+    throw Error('unexpected request');
+  }));
+  await mount();
+  await act(async()=>{seekFromRuler(1.5);});
+  await renderPreview();
+  expect(host.textContent).toContain('渲染引擎尚未就绪');
+  await act(async()=>host.querySelector<HTMLButtonElement>('.engine-status button')!.click());
+  expect(requests).toEqual(['GET','POST']);
+  expect(host.textContent).toContain('已连接');
+  expect(host.textContent).not.toContain('渲染引擎尚未就绪');
+  expect(timecode()).toBe('00:01:15');
 });

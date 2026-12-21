@@ -1,9 +1,39 @@
 import { useMemo, useRef, useState } from 'react';
 import { ArrowRight, Clapperboard, Search, X } from 'lucide-react';
 import { flattenActions } from './authoring';
+import { isStudioWorkspace, visitDrafts } from './blocks/workspace-state';
 import type { Project } from './core/types';
 import type { SavedProject } from './storage';
 import './saved-projects.css';
+
+function importDetails(project: Project) {
+  let drafts = 0;
+  if (isStudioWorkspace(project.workspace)) visitDrafts(project.workspace.blockly, () => { drafts++; });
+  return [
+    `${flattenActions(project.actions).length} 个动作`,
+    `${drafts} 块草稿`,
+    `${project.assets?.length || 0} 个素材`,
+    `${project.scene.markers?.length || 0} 个标记`,
+  ].join(' · ');
+}
+
+export function ImportConflict({ local, incoming, onCopy, onCancel }: {
+  local: Project; incoming: Project; onCopy(): void; onCancel(): void;
+}) {
+  return <>
+    <p className="modal-description">本机已有同一作品的不同版本。打开副本会保留两份作品，原作不会被覆盖。</p>
+    <dl className="import-comparison">
+      {[local, incoming].map((project, index) => <div key={index}>
+        <dt>{index ? '导入文件' : '本机作品'}</dt>
+        <dd><strong>{project.name}</strong><small>{importDetails(project)}</small></dd>
+      </div>)}
+    </dl>
+    <div className="project-library-actions">
+      <button type="button" className="small-button primary" onClick={onCopy}>打开为副本</button>
+      <button type="button" className="small-button" onClick={onCancel}>取消</button>
+    </div>
+  </>;
+}
 
 export function SavedProjects({ items, currentProject, onOpen, onContinue }: {
   items: SavedProject[];

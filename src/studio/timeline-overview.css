@@ -1,0 +1,145 @@
+.tl-overview {
+  container: timeline-overview / inline-size;
+  flex: none;
+  min-width: 0;
+  padding: 7px 14px 3px;
+  background: #1b2432;
+  border-bottom: 1px solid #354154;
+  color: #d6dfed;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-overview-empty { padding-block: 10px; color: #b3c3d4; }
+
+.tl-overview-caption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 17px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tl-overview-caption strong { color: #89dec9; }
+.tl-overview-caption span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.tl-overview-caption small { font-size: 10px; color: #adc1d3; }
+
+.tl-overview-map {
+  position: relative;
+  height: 28px;
+  margin: 8px 0 3px;
+  background: #111a27;
+  border-radius: 3px;
+}
+
+.tl-overview button.tl-overview-shot {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 0;
+  container: timeline-shot / inline-size;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  border-radius: 3px;
+  box-shadow: inset -1px 0 #1b2432;
+  background: #30435b;
+  color: #dce9f7;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tl-overview button.tl-overview-shot:nth-child(even) { background: #354c63; }
+.tl-overview button.tl-overview-shot:is(:hover, :focus-visible) { background: #42627b; }
+.tl-overview button.tl-overview-shot[aria-pressed=true] { background: #287265; color: white; }
+.tl-overview button.tl-overview-shot:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+.tl-overview-shot b { flex: none; font-weight: 600; }
+.tl-overview-shot span { text-overflow: ellipsis; overflow: hidden; }
+@container timeline-shot (min-width: 70px) {
+  .tl-overview-shot b { margin-left: 6px; }
+  .tl-overview-shot span { margin-right: 6px; }
+}
+@container timeline-shot (width < 70px) { .tl-overview-shot span { display: none; } }
+@container timeline-shot (width < 30px) { .tl-overview-shot b { font-size: 9px; } }
+@container timeline-shot (width < 20px) { .tl-overview-shot b { display: none; } }
+
+.tl-overview-map > i { position: absolute; pointer-events: none; }
+.tl-overview-range {
+  inset-block: 0;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1.5px #79d6be;
+  background: #75d5bd14;
+}
+
+.tl-overview-audio { bottom: 2px; height: 2px; background: #98cdfb; }
+.tl-overview-map > .tl-overview-marker {
+  top: -3px;
+  width: 6px;
+  height: 6px;
+  background: #ffd366;
+  transform: translateX(-50%) rotate(45deg);
+  box-shadow: 0 0 0 1px #1b2432;
+  pointer-events: auto;
+}
+.tl-overview-head { top: -3px; bottom: -2px; width: 2px; margin-left: -1px; background: linear-gradient(#ffb777 20%, #ffb77755 35% 65%, #ffb777 80%); }
+.tl-overview-head::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: -3px;
+  border: 4px solid transparent;
+  border-top: 6px solid #ffb777;
+}
+
+.tl-overview-ruler {
+  display: flex;
+  justify-content: space-between;
+  position: relative;
+  font: 10px/20px ui-monospace, monospace;
+  color: #aabdd0;
+  white-space: nowrap;
+}
+.tl-overview-tick { position: absolute; transform: translateX(-50%); }
+.tl-overview-end { color: #d2e1ef; }
+.tl-overview-ruler input {
+  position: absolute;
+  appearance: none;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  cursor: crosshair;
+  opacity: 0;
+}
+/* The timeline already draws the playhead. Native thumbs inset both ends of
+   the track and would skew a click by several seconds on a long chapter. */
+.tl-overview-ruler input::-webkit-slider-thumb { appearance: none; width: 0; height: 100%; }
+.tl-overview-ruler input::-moz-range-thumb { width: 0; border: 0; }
+.tl-overview-ruler:focus-within { outline: 1px solid #79d6be; border-radius: 3px; }
+@container timeline-overview (width < 720px) {
+  .tl-overview-tick:nth-child(even) { display: none; }
+}
+@container timeline-overview (width < 390px) {
+  .tl-overview-tick { display: none; }
+}
+@container timeline-overview (width < 290px) {
+  .tl-overview-caption small { display: none; }
+}
+
+/* Keep room for the child list and property inspector in a short editor. */
+@container timeline (height < 590px) {
+  .tl-overview:not(.tl-overview-empty) { padding-block: 3px 0; }
+  .tl-overview-map { height: 23px; margin-block: 6px 2px; }
+  .tl-overview-ruler { line-height: 17px; }
+}
+@container timeline (height < 450px) {
+  .tl-overview-caption { height: 14px; line-height: 14px; }
+  .tl-overview-map { height: 21px; }
+  .tl-overview-ruler { line-height: 15px; }
+}
+@container timeline (height < 390px) {
+  .tl-overview-caption { display: none; }
+}

@@ -35,6 +35,8 @@ npm run desktop
 
 在“文件 → 运行环境”中可选择已安装 Manim 的 Python，可保存后重新连接或留空恢复自动检测。设置持久化为用户数据目录下的 `desktop-settings.json`；不修改 Conda 环境。引擎启动失败会显示中文诊断和重试按钮。应用安装包包含页面、Node 引擎和 Python worker；**Python / Manim、LaTeX 和字体仍使用外部环境**。
 
+从 v0.5.5 源码运行时，安装或修复依赖后可在编辑器中点“重新检查”。使用相同路径重试会保留正在渲染的任务，切换 Python 路径会停止原服务中的渲染。返回编辑器时保留选中对象、播放头和撤销记录。
+
 浏览器和桌面是不同的项目存储空间。已有浏览器作品需先保存项目，再在桌面导入；带素材的作品使用包含素材的 ZIP 备份。桌面编辑器不启用 Node integration，保留 context isolation、sandbox 和 CSP，禁用外部页面导航。只有设置窗口有经过来源校验的窄 IPC；剪贴板仅对可信界面允许文字写入，禁止读取权限。
 
 从 [GitHub Releases](https://github.com/zhuozheng2006/anyvis/releases/latest) 下载最新版，Mac M 系列芯片选择 ARM64，Intel 芯片选择 x64。安装包命令和三平台 CI 见[打包说明](./PACKAGING.md)，各平台的启动与安装验收情况见[检查记录](../docs/verification.md#最新桌面测试包)。

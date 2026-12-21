@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Timeline as TimelineEditor, type TimelineState } from '@xzdarcy/react-timeline-editor';
-import { ArrowLeft, ArrowRight, Bookmark, Clock3, Copy, Layers3, Magnet, Maximize2, Minus, Music2, Pause, Play, Plus, Scissors, SkipBack, Sparkles, Trash2, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Bookmark, Clock3, Copy, Layers3, Magnet, Maximize2, Minus, Music2, Palette, Pause, Play, Plus, Scissors, SkipBack, Sparkles, Trash2, Volume2, VolumeX, X } from 'lucide-react';
 import type { TimelineRow } from '@xzdarcy/timeline-engine';
 import type { Project } from './core/types';
+import { expansionError } from './core/project';
 import { CURATED_BLOCK_CATALOG, getBlockDefinition } from './core/catalog';
-import { actionLabel, actionTrack, appendAction, duplicateAction, flattenActions, managedDefinition, managedObject, parallelWithNext, removeAction, removeActions, reorderAction, scaleActionsDuration, timelineClips, updateAction } from './authoring';
+import { actionLabel, actionTrack, appendAction, duplicateAction, managedDefinition, managedObject, parallelWithNext, removeAction, removeActions, reorderAction, scaleActionsDuration, timelineClips, updateAction } from './authoring';
 import { audioClips, checkedEdit, committedClipRange, editAudioClip, frameTime, moveAnimationClip, moveAnimationClips, resizeAnimationClip, splitActionClip, splitAudioClip } from './timeline-model';
 import { AudioWaveform } from './AudioWaveform';
 import { ActionInspector } from './ActionInspector';
@@ -12,8 +13,14 @@ import { TimelineMarkerBar, addMarker, clearMarkers, removeMarker, snapTimeToMar
 import { SmartMarkerModal } from './SmartMarkerModal';
 import { canUsePlaybackSpaceShortcut, canUseWorkspaceShortcut } from './studio-shortcuts';
 import { classifyActionCategory } from './timeline-category';
+import { TimelineOverview } from './TimelineOverview';
+import { TimelineSearch } from './TimelineSearch';
+import { TimelineShot } from './TimelineShot';
+import { buildTimelineEntries, timelineTitle, type TimelineEntry } from './timeline-navigation';
+import { timecode } from './timeline-time';
 import '@xzdarcy/react-timeline-editor/dist/react-timeline-editor.css';
 import './timeline.css';
+import './timeline-navigation.css';
 
 interface Props {
   project: Project; selectedId: string | null; time: number; playing?: boolean; canPlay?: boolean;
@@ -22,15 +29,27 @@ interface Props {
   onMusicSettings?(): void;
   selectedIds?: string[];
   onSelectIds?(ids: string[]): void;
+  initialOccurrence?: string;
+  onOccurrenceChange?(key: string | undefined): void;
 }
 const palette = ['#6ca6ed', '#b295e8', '#72bfa5', '#e4ad63', '#e089aa'];
 const rulerStartLeft = 16;
+const clipName = (action: TimelineEntry['action']) => action.type === 'sequence' ? timelineTitle(action) : actionLabel(action);
 const effects = { animation: { id: 'animation', name: '动画' }, audio: { id: 'audio', name: '配音' }, event: { id: 'event', name: '事件' } };
-export const timecode = (value: number, fps = 30) => {
-  const frames = Math.max(0, Math.round(value * fps));
-  return `${Math.floor(frames / fps / 60).toString().padStart(2, '0')}:${(Math.floor(frames / fps) % 60).toString().padStart(2, '0')}:${(frames % fps).toString().padStart(2, '0')}`;
-};
-export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, time, playing = false, canPlay = false, onChange, onSelect, onSelectIds, onShowBlocks, onSeek, onError, onPlay, onMusicSettings }: Props) {
+export { timecode } from './timeline-time';
+export function Timeline(props: Props) {
+  const overBudget = useMemo(() => expansionError(props.project.actions), [props.project.actions]);
+  if (overBudget) return (
+    <section className="tl-editor tl-budget-error" aria-label="动画时间轴">
+      <strong>时间轴暂不能展开</strong>
+      <p role="alert">{overBudget.message}</p>
+      <button type="button" onClick={() => props.onShowBlocks(overBudget.blockId)}>定位重复积木</button>
+    </section>
+  );
+  return <TimelineContent key={props.project.id} {...props} />;
+}
+
+function TimelineContent({ project, selectedId, selectedIds: propsSelectedIds, initialOccurrence, onOccurrenceChange, time, playing = false, canPlay = false, onChange, onSelect, onSelectIds, onShowBlocks, onSeek, onError, onPlay, onMusicSettings }: Props) {
   const [scale, setScale] = useState(80), [snapping, setSnapping] = useState(true);
   const [adding, setAdding] = useState(false), [query, setQuery] = useState('');
   const [revision, setRevision] = useState(0), [hint, setHint] = useState('');
@@ -44,28 +63,61 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
   const editor = useRef<TimelineState>(null), trackLabels = useRef<HTMLDivElement>(null), surface = useRef<HTMLDivElement>(null);
   const clips = useMemo(() => timelineClips(project.actions), [project.actions]);
   const audio = useMemo(() => audioClips(project), [project]);
+  const entries = useMemo(() => buildTimelineEntries(project, audio), [project, audio]);
+  const audioById = useMemo(() => new Map(audio.map(clip => [clip.id, clip])), [audio]);
+  const entriesByAudio = useMemo(() => new Map(entries.filter(e => e.audioId).map(e => [e.audioId, e])), [entries]);
+  const roots = useMemo(() => entries.filter(e => !e.depth), [entries]);
+  const [viewWidth, setViewWidth] = useState(600);
+  const [mapOpen, setMapOpen] = useState<boolean | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const [focusAfterNavigation, setFocusAfterNavigation] = useState<'selection' | 'overview' | null>(null);
 
-  const selectedIds = propsSelectedIds ?? (internalSelectedIds.length > 0 ? internalSelectedIds : selectedId ? [selectedId] : []);
+  // A selected child can survive returning to the top-level tracks. Never
+  // carry that hidden definition into a Shift-click or marquee batch edit.
+  const rootIds = useMemo(() => new Set(project.actions.map(a => a.id)), [project.actions]);
+  const trackSelection = useCallback((ids: string[]) =>
+    ids.length > 1 ? ids.filter(id => rootIds.has(id)) : ids, [rootIds]);
+  const selectedIds = useMemo(() => trackSelection(propsSelectedIds ?? (
+    internalSelectedIds.length > 0 ? internalSelectedIds : selectedId ? [selectedId] : []
+  )), [trackSelection, propsSelectedIds, internalSelectedIds, selectedId]);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
-  const handleSelectIds = useCallback((ids: string[]) => {
+  const handleSelectIds = useCallback((requested: string[]) => {
+    const ids = trackSelection(requested);
     // Notify the primary item first: existing parents may reset their selection
     // in onSelect. The complete selection must be the final update.
     onSelect(ids[0] ?? '');
     if (onSelectIds) onSelectIds(ids);
     else setInternalSelectedIds(ids);
-  }, [onSelectIds, onSelect]);
+  }, [onSelectIds, onSelect, trackSelection]);
 
   const primarySelectedId = selectedIds[0] ?? selectedId;
-  const selected = flattenActions(project.actions).find(a => a.id === primarySelectedId);
-  const selectedClip = clips.find(c => c.action.id === primarySelectedId), selectedAudio = audio.find(c => c.action.id === primarySelectedId);
+  const [occurrence, setOccurrence] = useState<string | undefined>(() => {
+    if (initialOccurrence && entries.some(e => e.key === initialOccurrence && e.action.id === primarySelectedId)) return initialOccurrence;
+    return entries.slice().reverse().find(e => e.action.id === primarySelectedId && e.start !== null && frameTime(e.start, project.scene.fps) <= time)?.key;
+  });
+  const selectedEntry = entries.find(e => e.key === occurrence && e.action.id === primarySelectedId)
+    ?? entries.find(e => e.action.id === primarySelectedId);
+  const sharedOccurrence = selectedEntry?.shared ? selectedEntry.key : undefined;
+  useEffect(() => { onOccurrenceChange?.(sharedOccurrence); }, [onOccurrenceChange, sharedOccurrence]);
+  const selected = selectedEntry?.action;
+  const [focusedId, setFocusedId] = useState<string | null>(() => selectedEntry?.depth ? selectedEntry.rootId : null);
+  const selectedRoot = roots.find(e => e.rootId === selectedEntry?.rootId);
+  const expandable = selectedRoot && entries.some(e => e.depth && e.rootId === selectedRoot.rootId);
+  const shot = focusedId && expandable && (selectedEntry?.depth || selectedRoot.rootId === focusedId) ? selectedRoot : undefined;
+  const children = useMemo(() => shot ? entries.filter(e => e.rootId === shot.rootId && e.depth) : [], [entries, shot]);
+  const selectedClip = clips.find(c => c.action.id === primarySelectedId);
+  const selectedAudio = selectedEntry?.audioId ? audioById.get(selectedEntry.audioId) : undefined;
   const definition = selected && getBlockDefinition(selected.type);
   const visual = clips.filter(c => c.action.type !== 'audio_play');
   const unknown = [...visual.filter(c => c.start === null || c.duration === null).map(c => ({ ...c, id: c.action.id })), ...audio.filter(c => c.start === null).map(c => ({ ...c, track: String(c.action.fields.name) }))];
   const tracks = [...new Set(visual.filter(c => c.start !== null && c.duration !== null).map(c => c.track))];
-  const knownEnd = Math.max(0, ...clips.map(c => (c.start || 0) + (c.duration || 0)), ...audio.map(c => (c.start || 0) + c.duration));
+  const knownEnd = Math.max(0, ...entries.map(e => e.start === null ? 0 : e.start + (e.duration ?? 0)));
+  const showMap = mapOpen ?? (knownEnd * 8 > viewWidth - rulerStartLeft);
   const musicEnabled = project.scene.backgroundMusic === 'piano', musicId = 'anyvis:default-piano';
   const tick = scale < 24 ? 5 : scale < 48 ? 2 : 1;
+  const minTicks = Math.ceil(Math.min(600, Math.max(10, knownEnd + 3)) / tick);
   const labels = [...tracks.map((name, i) => ({ id: `visual:${i}`, name, colour: palette[i % palette.length], audio: false })), ...audio.map(c => ({ id: c.id, name: String(c.action.fields.name), colour: '#6ec5a6', audio: true })), ...(musicEnabled ? [{ id: musicId, name: '默认钢琴配乐', colour: '#d4b481', audio: true }] : [])];
 
   const rows: TimelineRow[] = useMemo(() => [
@@ -74,13 +126,31 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
       effectId: c.duration === 0 ? 'event' : 'animation', selected: selectedIdSet.has(c.action.id),
       movable: true, flexible: c.duration! > 0 && typeof c.action.fields.duration === 'number' && !getBlockDefinition(c.action.type)?.container, minStart: 0, maxEnd: 600,
     })) })),
-    ...audio.map(c => ({ id: c.id, actions: c.start === null ? [] : [{ id: c.id, start: c.start, end: c.start + Math.max(1 / project.scene.fps, c.duration), effectId: 'audio', selected: selectedIdSet.has(c.action.id), movable: c.editable && c.duration > 0, flexible: c.editable && c.duration > 0, minStart: 0, maxEnd: c.stop ?? 600 }] })),
+    ...audio.map(c => ({ id: c.id, actions: c.start === null ? [] : [{ id: c.id, start: c.start, end: c.start + Math.max(1 / project.scene.fps, c.duration), effectId: 'audio', selected: selectedIdSet.has(c.action.id) && (c.action.id !== primarySelectedId || selectedAudio?.id === c.id), movable: c.editable && c.duration > 0, flexible: c.editable && c.duration > 0, minStart: 0, maxEnd: c.stop ?? 600 }] })),
     ...(musicEnabled ? [{ id: musicId, actions: [{ id: musicId, start: 0, end: Math.max(.1, knownEnd), effectId: 'audio', movable: false, flexible: false }] }] : []),
-  ], [project, selectedIdSet, revision]); // Fresh projection also rolls back rejected gestures; library mutates its own copy.
+  ], [project, selectedIdSet, selectedAudio, primarySelectedId, revision]); // Fresh projection also rolls back rejected gestures; library mutates its own copy.
 
-  useEffect(() => { editor.current?.setTime(time); }, [time, revision, scale]);
+  useEffect(() => { editor.current?.setTime(time); }, [time, revision, scale, shot]);
+  useLayoutEffect(() => {
+    const node = surface.current?.querySelector<HTMLElement>('.timeline-editor');
+    if (!node) return;
+    const measure = () => { if (node.clientWidth) setViewWidth(node.clientWidth); };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      return () => observer.disconnect();
+    }
+  }, [shot]);
 
-  const resolveId = (id: string) => audio.find(c => c.id === id)?.action.id || id;
+  const resolveId = (id: string) => audioById.get(id)?.action.id || id;
+  const selectClip = (id: string, multi = false) => {
+    const resolved = resolveId(id);
+    const entry = entriesByAudio.get(id);
+    if (entry) setOccurrence(entry.key);
+    if (!multi) handleSelectIds([resolved]);
+    else handleSelectIds(selectedIds.includes(resolved) ? selectedIds.filter(i => i !== resolved) : [...selectedIds, resolved]);
+  };
   const mutate = (operation: () => Project): boolean => {
     try { const next = operation(); onChange(next); setHint(''); return true; }
     catch (error) { onError((error as Error).message); return false; }
@@ -97,7 +167,7 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
     const resolved = resolveId(id);
     const isMulti = selectedIds.length > 1 && selectedIds.includes(resolved);
     if (!isMulti) handleSelectIds([resolved]);
-    const clip = audio.find(c => c.id === id);
+    const clip = audioById.get(id);
     const snap = (value: number) => (snapping && project.scene.markers?.length ? snapTimeToMarkers(project.scene.markers, value) : value);
     const { start: nextStart, end: nextEnd } = committedClipRange(start, end, mode, snap);
     if (clip) {
@@ -125,7 +195,53 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
     }
   };
   const options = CURATED_BLOCK_CATALOG.filter(d => !managedDefinition(d) && !['code', 'audio_play'].includes(d.type) && [d.label, d.category, d.type].join(' ').toLowerCase().includes(query.toLowerCase()));
-  const fit = () => { setScale(Math.max(8, Math.min(240, ((surface.current?.clientWidth || 800) - 185) / Math.max(5, knownEnd + 1)))); editor.current?.setScrollLeft(0); };
+  // The real editor stays at a scale where frame snapping and drag handles
+  // are usable. The overview and the shot ruler are read-only projections.
+  const [target, setTarget] = useState<{ at: number; row?: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!target || shot) return;
+    const width = surface.current?.querySelector('.timeline-editor')?.clientWidth || viewWidth;
+    const maxLeft = minTicks * tick * scale + rulerStartLeft - width;
+    const left = Math.max(0, Math.min(maxLeft, target.at * scale - width * .33));
+    editor.current?.setScrollLeft(left);
+    setScrollLeft(left);
+    if (target.row !== undefined) editor.current?.setScrollTop(Math.max(0, target.row * 58 - 10));
+    setTarget(null);
+  }, [target, shot, scale, viewWidth, tick, minTicks]);
+  useLayoutEffect(() => {
+    if (!focusAfterNavigation) return;
+    const selector = focusAfterNavigation === 'overview' ? '.tl-overview-shot[aria-pressed="true"]' : '.tl-child-row[tabindex="0"]';
+    (panel.current?.querySelector<HTMLElement>(selector) ?? surface.current)?.focus({ preventScroll: true });
+    setFocusAfterNavigation(null);
+  }, [focusAfterNavigation]);
+  const returnToOverview = (at = time) => {
+    if (shot) setFocusAfterNavigation('overview');
+    setFocusedId(null);
+    setMapOpen(true);
+    setTarget({ at });
+  };
+  const fit = () => {
+    returnToOverview(0);
+    setScale(Math.max(8, Math.min(240, (viewWidth - rulerStartLeft - 8) / Math.max(5, knownEnd))));
+  };
+  const choose = (entry: TimelineEntry) => {
+    const container = entry.depth > 0 || entries.some(e => e.rootId === entry.rootId && e.depth);
+    setOccurrence(entry.key);
+    handleSelectIds([entry.action.id]);
+    setFocusedId(container ? entry.rootId : null);
+    setHoverInfo(null);
+    setHint('');
+    setAdding(false);
+    if (entry.start !== null) {
+      seek(entry.start);
+      if (!container) setTarget({ at: entry.start, row: rows.findIndex(r => r.actions.some(a => a.id === (entry.audioId ?? entry.action.id))) });
+    }
+  };
+  const jump = (value: number) => {
+    seek(value);
+    if (shot && shot.start !== null && shot.duration !== null && value >= shot.start && value <= shot.start + shot.duration) return;
+    setFocusedId(null); setTarget({ at: value });
+  };
   const shiftOrder = (direction: number) => {
     if (!selectedClip) return;
     const index = selectedClip.index, before = direction < 0 ? clips[index - 1]?.action.id : clips[index + 2]?.action.id || null;
@@ -219,11 +335,23 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
     };
   }, [selecting]);
 
-  return <section className="tl-editor" aria-label="动画时间轴" onKeyDown={event => {
+  const inspector = selected && <ActionInspector key={selected.id} action={selected} actions={project.actions} assets={project.assets}
+    frameAspect={project.scene.width / project.scene.height}
+    fields={managedObject(selected) ? ['appear', 'duration', 'mode'].filter(name => definition?.fields.some(f => f.name === name)) : undefined}
+    onChange={fields => mutate(() => updateAction(project, selected.id, fields))} onError={onError}/>;
+
+  return <section ref={panel} className="tl-editor" aria-label="动画时间轴" onKeyDown={event => {
     if (!canUseWorkspaceShortcut(event.nativeEvent)) return;
     // Leave application/browser shortcuts (save, undo, history navigation) alone.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    if (event.code === 'Space') {
+    if (event.key === '/') {
+      event.preventDefault(); search.current?.focus();
+    }
+    else if (event.key === 'Escape' && shot) { event.preventDefault(); returnToOverview(); }
+    else if ((shot || selectedEntry?.depth) && ['d', 'c', 'delete', 'backspace'].includes(event.key.toLowerCase())) {
+      event.preventDefault(); setHint('请在积木中调整子动作的结构。');
+    }
+    else if (event.code === 'Space') {
       if (!canUsePlaybackSpaceShortcut(event.nativeEvent)) return;
       event.preventDefault(); if (canPlay) onPlay?.();
     }
@@ -273,9 +401,12 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
       <button aria-label={playing ? '暂停时间轴预览' : '播放时间轴预览'} disabled={!canPlay} title={canPlay ? '空格：播放 / 暂停' : '先生成预览'} onClick={onPlay}>{playing ? <Pause size={15}/> : <Play size={15}/>}</button>
       <span className="tl-timecode">{timecode(time, project.scene.fps)}</span><small className="tl-fps">{project.scene.fps} FPS</small><div className="tl-spacer"/>
       <button aria-label="磁性吸附" aria-pressed={snapping} title="吸附片段边缘与帧网格（S）" onClick={() => setSnapping(v => !v)}><Magnet size={15}/></button>
-      <button aria-label="添加时间轴标记" title="在当前播放头处添加时间标记（M）" onClick={handleAddMarker}><Bookmark size={14}/> 标记</button>
-      <button aria-label="节奏标记助手" title="按设定间隔、BPM 或实际动作起点生成标记" onClick={() => setSmartMarkerOpen(true)}><Sparkles size={14}/> 节奏标记</button>
-      <button aria-label="设置默认配乐" title={musicEnabled ? '自动钢琴配乐' : '当前无默认配乐'} onClick={onMusicSettings}><Music2 size={14}/> 配乐</button>
+      <button aria-label="添加时间轴标记" title="在当前播放头处添加时间标记（M）" onClick={handleAddMarker}><Bookmark size={14}/> <span>标记</span></button>
+      <button aria-label="节奏标记助手" title="按设定间隔、BPM 或实际动作起点生成标记"
+        onClick={() => knownEnd > 600 ? onError('请先将作品缩短到 10 分钟以内，再生成节奏标记。') : setSmartMarkerOpen(true)}>
+        <Sparkles size={14}/> <span>节奏标记</span>
+      </button>
+      <button aria-label="设置默认配乐" title={musicEnabled ? '自动钢琴配乐' : '当前无默认配乐'} onClick={onMusicSettings}><Music2 size={14}/> <span>配乐</span></button>
       <button
         type="button"
         className={`tl-color-mode-btn ${colorMode === 'category' ? 'active' : ''}`}
@@ -283,16 +414,30 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
         aria-label={`切换时间轴配色模式（当前：${colorMode === 'category' ? '按动作分类' : '按轨道统一'}）`}
         onClick={() => setColorMode(m => (m === 'category' ? 'track' : 'category'))}
       >
-        <Sparkles size={13} /> {colorMode === 'category' ? '分类色彩' : '轨道色彩'}
+        <Palette size={13} /> <span>{colorMode === 'category' ? '分类色彩' : '轨道色彩'}</span>
       </button>
-      <button onClick={() => add('wait')}><Clock3 size={14}/> 等待</button><button className="tl-add" onClick={() => setAdding(!adding)}><Plus size={14}/> 动画</button>
-      <span className="tl-divider"/><button aria-label="缩小时间轴" onClick={() => setScale(s => Math.max(8, s / 1.4))}><Minus size={14}/></button><input className="tl-scale" aria-label="时间轴缩放" type="range" min="8" max="240" value={scale} onChange={e => setScale(Number(e.target.value))}/><button aria-label="放大时间轴" onClick={() => setScale(s => Math.min(240, s * 1.4))}><Plus size={14}/></button><button aria-label="适合全部片段" onClick={fit}><Maximize2 size={14}/></button>
+      <button title="添加等待" aria-label="等待" onClick={() => add('wait')}><Clock3 size={14}/> <span>等待</span></button><button title="添加动画" aria-label="动画" className="tl-add" onClick={() => setAdding(!adding)}><Plus size={14}/> <span>动画</span></button>
+      <span className="tl-divider"/><button aria-label="缩小时间轴" disabled={!!shot} onClick={() => setScale(s => Math.max(8, s / 1.4))}><Minus size={14}/></button><input className="tl-scale" aria-label="时间轴缩放" disabled={!!shot} type="range" min="8" max="240" value={scale} onChange={e => setScale(Number(e.target.value))}/><button aria-label="放大时间轴" disabled={!!shot} onClick={() => setScale(s => Math.min(240, s * 1.4))}><Plus size={14}/></button><button aria-label="适合全部片段" title="适合全部片段 · 打开全章总览" onClick={fit}><Maximize2 size={14}/></button>
     </div>
+    <div className="tl-navigation">
+      <button type="button" aria-label="显示全章总览" title="展开或收起全章总览" aria-pressed={showMap}
+        onClick={() => setMapOpen(!showMap)}><Layers3 size={14}/> 总览</button>
+      <TimelineSearch entries={entries} roots={roots} input={search} fps={fps} onDismiss={() => setFocusAfterNavigation('selection')} onChoose={entry => {
+        setFocusAfterNavigation('selection');
+        choose(entry);
+      }}/>
+      {!shot && expandable && selectedRoot && <button className="tl-expand" onClick={() => choose(selectedEntry?.depth ? selectedEntry : selectedRoot)}>展开子动作 <ArrowRight size={13}/></button>}
+      <small>{roots.length} 个片段</small>
+    </div>
+    {showMap && <TimelineOverview entries={entries} markers={project.scene.markers ?? []} duration={knownEnd} time={time}
+      visibleStart={shot ? shot.start ?? 0 : Math.max(0, (scrollLeft - rulerStartLeft) / scale)}
+      visibleEnd={shot ? (shot.start === null ? 0 : shot.start + (shot.duration ?? 0)) : Math.max(0, (scrollLeft + viewWidth - rulerStartLeft) / scale)}
+      selectedRootId={selectedEntry?.rootId ?? null} onChoose={choose} onSeek={jump}/>}
     <TimelineMarkerBar
       markers={project.scene.markers}
       currentTime={time}
       fps={project.scene.fps}
-      onSeek={seek}
+      onSeek={jump}
       onAddMarker={handleAddMarker}
       onOpenSmartMarker={() => setSmartMarkerOpen(true)}
       onClearAllMarkers={() => mutate(() => clearMarkers(project))}
@@ -300,6 +445,8 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
       onRemoveMarker={markerId => mutate(() => removeMarker(project, markerId))}
     />
     {adding && <div className="tl-library"><input aria-label="搜索动画动作" placeholder="搜索移动、变形、循环…" value={query} onChange={e => setQuery(e.target.value)}/><button onClick={() => setAdding(false)}>关闭</button><div>{options.map(d => <button key={d.type} onClick={() => add(d.type)}><i style={{ background: d.colour }}/>{d.label}</button>)}</div></div>}
+    {shot ? <TimelineShot shot={shot} items={children} selectedKey={selectedEntry?.key} fps={fps} time={time}
+      onChoose={choose} onSeek={seek} onBack={() => returnToOverview()} onShowBlocks={onShowBlocks}/> :
     <div className="tl-body" ref={surface} tabIndex={0} aria-label="时间轴编辑区"
       onWheel={e => { if (e.ctrlKey || e.metaKey) setScale(s => Math.max(8, Math.min(240, s * (e.deltaY < 0 ? 1.15 : 1 / 1.15)))); }}
       onMouseMove={e => {
@@ -329,7 +476,9 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
       }}>
       <aside className="tl-labels"><div className="tl-track-heading">轨道<span>{labels.length}</span></div><div className="tl-label-scroll" ref={trackLabels} onWheel={e => { if (trackLabels.current) editor.current?.setScrollTop(trackLabels.current.scrollTop + e.deltaY); }}>{labels.map(label => {
         const isMusic = label.id === musicId;
-        const audioClip = !isMusic && label.audio ? audio.find(c => c.id === label.id) : null;
+        const audioClip = !isMusic && label.audio ? audioById.get(label.id) : null;
+        const voice = entriesByAudio.get(label.id);
+        const warning = voice?.shared ? '，修改会影响所有轮次' : '';
         const isMuted = audioClip ? audioClip.action.fields.muted === 'yes' : false;
 
         return (
@@ -340,8 +489,8 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
               <button
                 type="button"
                 className="tl-track-mute-btn"
-                title={isMuted ? '点击取消静音' : '点击静音此配音轨'}
-                aria-label={isMuted ? `取消静音 ${label.name}` : `静音 ${label.name}`}
+                title={(isMuted ? '点击取消静音' : '点击静音此配音轨') + warning}
+                aria-label={(isMuted ? `取消静音 ${label.name}` : `静音 ${label.name}`) + warning}
                 onClick={e => {
                   e.stopPropagation();
                   mutate(() => {
@@ -354,23 +503,18 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
                 {isMuted ? <VolumeX size={12} color="#f87171" /> : <Volume2 size={12} color="#94a3b8" />}
               </button>
             )}
-            <small>{isMusic ? '配乐 · 自动铺满' : label.audio ? (isMuted ? '配音 · 已静音' : '配音 · 独立音轨') : '动画 · 顺序联动'}</small>
+            {voice?.shared ? <small title={voice.context}>第 {voice.rounds.join(' / ')} 轮 · {isMuted ? '全部静音' : '共享配音'}</small> :
+              <small>{isMusic ? '配乐 · 自动铺满' : label.audio ? (isMuted ? '配音 · 已静音' : '配音 · 独立音轨') : '动画 · 顺序联动'}</small>}
           </div>
         );
       })}</div></aside>
-      <TimelineEditor ref={editor} editorData={rows} effects={effects} style={{ flex: 1, width: 0, height: '100%' }} scale={tick} scaleWidth={scale * tick} scaleSplitCount={tick * project.scene.fps} startLeft={rulerStartLeft} rowHeight={58} minScaleCount={Math.ceil(Math.max(10, knownEnd + 3) / tick)} maxScaleCount={Math.ceil(600 / tick)} gridSnap={snapping} dragLine={snapping} autoScroll autoReRender={false}
+      <TimelineEditor ref={editor} editorData={rows} effects={effects} style={{ flex: 1, width: 0, height: '100%' }} scale={tick} scaleWidth={scale * tick} scaleSplitCount={tick * project.scene.fps} startLeft={rulerStartLeft} rowHeight={58} minScaleCount={minTicks} maxScaleCount={Math.ceil(600 / tick)} gridSnap={snapping} dragLine={snapping} autoScroll autoReRender={false}
         onChange={() => false}
         onScroll={({ scrollTop, scrollLeft: nextScrollLeft }) => { if (trackLabels.current) trackLabels.current.scrollTop = scrollTop; setScrollLeft(nextScrollLeft); }}
         onCursorDrag={seek} onClickTimeArea={value => { seek(value); return true; }} onClickRow={(_, { time: value }) => seek(value)}
         onClickAction={(e, { action }) => {
           if (action.id === musicId) { onMusicSettings?.(); return; }
-          const resolved = resolveId(action.id);
-          if (e.shiftKey || e.metaKey || e.ctrlKey) {
-            const next = selectedIds.includes(resolved) ? selectedIds.filter(id => id !== resolved) : [...selectedIds, resolved];
-            handleSelectIds(next);
-          } else {
-            handleSelectIds([resolved]);
-          }
+          selectClip(action.id, e.shiftKey || e.metaKey || e.ctrlKey);
         }}
         onDoubleClickAction={(_, { action }) => action.id === musicId ? onMusicSettings?.() : onShowBlocks(resolveId(action.id))}
         onActionMoveStart={() => setHint('拖动中…')}
@@ -380,7 +524,7 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
         onActionResizing={({ action, start, end, dir }) => {
           if (end - start < 1 / project.scene.fps - 1e-8) return false;
           if (action.effectId !== 'audio' && dir === 'left') return false;
-          const clip = audio.find(c => c.id === action.id);
+          const clip = audioById.get(action.id);
           if (clip && (clip.offset + (dir === 'left' ? start - clip.start! : 0) < -1e-8 || clip.offset + end - clip.start! > clip.sourceDuration + 1e-8)) return false;
           setHint(`${timecode(start, project.scene.fps)} → ${timecode(end, project.scene.fps)}`);
         }}
@@ -412,10 +556,12 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
               </div>
             );
           }
-          const clip = audio.find(c => c.id === item.id), source = clip?.action || clips.find(c => c.action.id === item.id)?.action;
+          const clip = audioById.get(item.id), source = clip?.action || clips.find(c => c.action.id === item.id)?.action;
           if (!source) return null;
           const label = labels.find(l => l.id === row.id);
-          const isItemPressed = selectedIdSet.has(source.id);
+          const isItemPressed = !!item.selected;
+          const containsSelection = !isItemPressed && !!selectedEntry?.depth && selectedEntry.rootId === source.id;
+          const named = source.type === 'sequence' && !!String(source.fields.label || '').trim();
           const cat = classifyActionCategory(clip ? { type: 'audio_play', fields: source.fields } : source);
           const clipColour = colorMode === 'category' ? cat.color : (label?.colour || '#6ca6ed');
           return (
@@ -424,35 +570,30 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
               tabIndex={0}
               data-action-id={source.id}
               data-category={cat.type}
-              aria-label={`${clip ? '配音' : actionLabel(source)} · [${cat.label}] · ${label?.name} · ${timecode(item.start, project.scene.fps)}`}
+              aria-label={`${clip ? '配音' : clipName(source)} · [${cat.label}] · ${label?.name} · ${timecode(item.start, project.scene.fps)}`}
               aria-pressed={isItemPressed}
               onClick={e => {
                 e.stopPropagation();
-                if (e.shiftKey || e.metaKey || e.ctrlKey) {
-                  const next = selectedIds.includes(source.id) ? selectedIds.filter(id => id !== source.id) : [...selectedIds, source.id];
-                  handleSelectIds(next);
-                } else {
-                  handleSelectIds([source.id]);
-                }
+                selectClip(item.id, e.shiftKey || e.metaKey || e.ctrlKey);
               }}
               onKeyDown={e => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  handleSelectIds([source.id]);
+                  selectClip(item.id);
                 }
               }}
-              className={`tl-item ${clip ? 'audio' : ''} ${item.effectId === 'event' ? 'event' : ''} ${source.fields.muted === 'yes' ? 'muted' : ''}`}
+              className={`tl-item ${containsSelection ? 'contains-selection' : ''} ${named ? 'named-sequence' : ''} ${clip ? 'audio' : ''} ${item.effectId === 'event' ? 'event' : ''} ${source.fields.muted === 'yes' ? 'muted' : ''}`}
               style={{
                 '--clip-colour': clipColour,
                 '--category-color': cat.color,
               } as React.CSSProperties}
-              title={clip ? '拖动移动配音；左右边缘裁剪源文件' : `[${cat.label}] 拖动调整顺序；右边缘调整时长；双击打开积木；按住 Shift/Cmd 多选`}
+              title={clip ? (!clip.editable ? entriesByAudio.get(clip.id)?.context + ' · 在积木中调整配音' : '拖动移动配音；左右边缘裁剪源文件') : `${clipName(source)} · [${cat.label}] 拖动调整顺序；右边缘调整时长；双击打开积木；按住 Shift/Cmd 多选`}
             >
               {clip && <AudioWaveform asset={project.assets?.find(a => a.id === source.fields.asset)} offset={clip.offset} duration={item.end - item.start}/>}
               <span className="tl-item-content">
                 <span className="tl-item-category-tag" style={{ backgroundColor: cat.color }}>{cat.label}</span>
                 {clip ? <Music2 size={12}/> : getBlockDefinition(source.type)?.container ? <Layers3 size={12}/> : null}
-                <span className="tl-item-title">{clip ? String(source.fields.name) : actionLabel(source)}</span>
+                <span className="tl-item-title">{clip ? String(source.fields.name) : clipName(source)}</span>
               </span>
               <small>{item.effectId === 'event' ? '事件' : `${(item.end - item.start).toFixed(2)}s`}{clip ? ` · ${Number(source.fields.gain)} dB` : ''}</small>
             </div>
@@ -476,10 +617,10 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
         }}/>
       )}
       {!labels.length && <div className="tl-empty"><Layers3 size={28}/><strong>给对象安排第一段动画</strong><p>从右侧添加对象或上传配音，再安排动画。</p></div>}
-    </div>
-    {unknown.length > 0 && <div className="tl-dynamic"><span>动态时长 · 在积木中编排</span>{unknown.map(c => <button key={c.id} onClick={() => { handleSelectIds([c.action.id]); onShowBlocks(c.action.id); }}>{actionLabel(c.action)} · {c.track}</button>)}</div>}
-    <div className="tl-status"><span title="Home 回到开头；End 到已知结尾；Shift + 方向键移动 10 帧；Delete 删除所选片段；C 分割片段；M 添加标记；按住 Shift/Cmd 多选">{hint || '拖动片段 · 边缘调整 · C 剃刀分割 · M 标记 · S 吸附 · ← → 逐帧 · Shift/Cmd 多选 · 空格播放'}</span><span>{timecode(knownEnd, project.scene.fps)} {unknown.length ? '+ 动态片段' : ''}</span></div>
-    <div className="tl-inspector">
+    </div>}
+    {!shot && unknown.length > 0 && <div className="tl-dynamic"><span>动态时长 · 在积木中编排</span>{unknown.map(c => <button key={c.id} onClick={() => { handleSelectIds([c.action.id]); onShowBlocks(c.action.id); }}>{clipName(c.action)} · {c.track}</button>)}</div>}
+    <div className="tl-status"><span title="Home 回到开头；End 到已知结尾；Shift + 方向键移动 10 帧；Delete 删除所选片段；C 分割片段；M 添加标记；按住 Shift/Cmd 多选">{hint || (shot ? '单击定位 · 双击打开积木 · ↑ ↓ 选择 · Esc 返回总览' : '拖动片段 · 边缘调整 · C 剃刀分割 · M 标记 · S 吸附 · ← → 逐帧 · Shift/Cmd 多选 · 空格播放')}</span><span>{timecode(knownEnd, project.scene.fps)} {unknown.length ? '+ 动态片段' : ''}</span></div>
+    <div className="tl-inspector" key={selectedEntry?.key}>
       {selectedIds.length > 1 ? (
         <div className="tl-batch-bar">
           <strong className="tl-batch-count">已选择 {selectedIds.length} 个片段</strong>
@@ -490,10 +631,18 @@ export function Timeline({ project, selectedId, selectedIds: propsSelectedIds, t
           <button aria-label="批量删除所选片段" onClick={deleteSelectedActions}><Trash2 size={14}/> 批量删除 ({selectedIds.length})</button>
           <button onClick={() => handleSelectIds([])}><X size={14}/> 取消选择</button>
         </div>
-      ) : selected ? <><div className="tl-selection-heading"><strong>{selectedAudio ? '配音' : actionLabel(selected)} <span>{selectedAudio ? String(selected.fields.name) : actionTrack(selected)}</span></strong><span>{(selectedAudio?.start ?? selectedClip?.start) == null ? '开始时间待定' : `开始 ${timecode((selectedAudio?.start ?? selectedClip?.start)!, project.scene.fps)}`}</span><div className="tl-spacer"/>
+      ) : selectedEntry?.depth && selected ? <>
+        <div className="tl-selection-heading tl-child-heading">
+          <strong title={selectedEntry.detail}>{selectedEntry.title}<span>{selectedEntry.detail}</span></strong>
+          <span>{selectedEntry.start === null ? '开始时间未知' : '开始 ' + timecode(selectedEntry.start, fps)}</span>
+          <button aria-label="定位到积木" onClick={() => onShowBlocks(selected.id)}>定位到积木 <ArrowRight size={13}/></button>
+        </div>
+        {selectedEntry.shared && <p className="tl-shared" role="note">{selectedEntry.context} · 修改参数会影响所有轮次。</p>}
+        {inspector}
+      </> : selected ? <><div className="tl-selection-heading"><strong>{selectedAudio ? '配音' : clipName(selected)} <span>{selectedAudio ? String(selected.fields.name) : actionTrack(selected)}</span></strong><span>{(selectedAudio?.start ?? selectedClip?.start) == null ? '开始时间待定' : `开始 ${timecode((selectedAudio?.start ?? selectedClip?.start)!, project.scene.fps)}`}</span><div className="tl-spacer"/>
         {selectedAudio ? <><button aria-label="在播放头处分割配音" disabled={!selectedAudio.editable || selectedAudio.start === null} onClick={() => mutate(() => { const result = splitAudioClip(project, selectedAudio, time); handleSelectIds([result.id]); return result.project; })}><Scissors size={14}/> 分割</button><button aria-label="配音静音" aria-pressed={selected.fields.muted === 'yes'} onClick={() => mutate(() => updateAction(project, selected.id, { muted: selected.fields.muted === 'yes' ? 'no' : 'yes' }))}>{selected.fields.muted === 'yes' ? <VolumeX size={14}/> : <Volume2 size={14}/>} 静音</button></> : <><button aria-label="加速所选片段 2x" title="将所选片段时长缩短为 0.5 倍（2x 加速）" disabled={!selectedClip?.duration} onClick={() => mutate(() => scaleActionsDuration(project, [selected.id], 0.5))}>2x</button><button aria-label="减速所选片段 0.5x" title="将所选片段时长延长为 2 倍（0.5x 减速）" disabled={!selectedClip?.duration} onClick={() => mutate(() => scaleActionsDuration(project, [selected.id], 2))}>0.5x</button><button aria-label="在播放头处分割动画片段" title="支持等待和匀速位移；其他动画暂不支持等价切分（C）" disabled={!canSplitVisual} onClick={handleSplitVisual}><Scissors size={14}/> 分割</button><button aria-label="片段前移" disabled={!selectedClip || selectedClip.index === 0} onClick={() => shiftOrder(-1)}><ArrowLeft size={14}/></button><button aria-label="片段后移" disabled={!selectedClip || selectedClip.index === clips.length - 1} onClick={() => shiftOrder(1)}><ArrowRight size={14}/></button><button title="与后一个片段同时执行" disabled={!selectedClip || selectedClip.index === clips.length - 1} onClick={() => mutate(() => checkedEdit(project, parallelWithNext(project, selected.id)))}><Layers3 size={14}/> 并行</button></>}
-        <button aria-label="复制所选片段" title="复制当前所选片段（D）" onClick={() => mutate(() => { const result = duplicateAction(project, selected.id); handleSelectIds([result.action.id]); return result.project; })}><Copy size={14}/> 复制</button><button onClick={() => onShowBlocks(selected.id)}>积木</button><button aria-label="删除所选片段" onClick={() => mutate(() => removeAction(project, selected.id))}><Trash2 size={14}/></button></div>
-        <ActionInspector key={selected.id} action={selected} actions={project.actions} assets={project.assets} frameAspect={project.scene.width / project.scene.height} fields={managedObject(selected) ? ['appear', 'duration', 'mode'].filter(name => definition?.fields.some(f => f.name === name)) : undefined} onChange={fields => mutate(() => updateAction(project, selected.id, fields))} onError={onError}/>
+        <button aria-label="复制所选片段" title="复制当前所选片段（D）" onClick={() => mutate(() => { const result = duplicateAction(project, selected.id); handleSelectIds([result.action.id]); return result.project; })}><Copy size={14}/> 复制</button><button aria-label="定位到积木" onClick={() => onShowBlocks(selected.id)}>积木</button><button aria-label="删除所选片段" onClick={() => mutate(() => removeAction(project, selected.id))}><Trash2 size={14}/></button></div>
+        {inspector}
         {definition?.container && <p className="tl-note">复合片段包含内部动作，双击打开积木。</p>}</> : <p className="tl-note">选择片段编辑参数。动画按顺序联动，可组合并行；配音独立放置和裁剪。按住 Shift / Cmd 多选或框选。</p>}
     </div>
     <SmartMarkerModal

@@ -45,7 +45,7 @@ function showSettings() {
   settingsWindow.loadURL(host.SETTINGS_URL).catch(error => { if (!quitting) dialog.showErrorBox('AnyVis 无法打开设置', error.message); });
 }
 
-async function showEditor(reload = false) {
+async function showEditor() {
   if (quitting || !engine?.service) return;
   if (!editorWindow || editorWindow.isDestroyed()) {
     editorWindow = secureWindow({ width: 1512, height: 982, minWidth: 1060, minHeight: 720 });
@@ -55,10 +55,9 @@ async function showEditor(reload = false) {
       if (!quitting) { status = { ...status, error: '编辑器进程已退出。可返回编辑器重新打开；已保存项目仍保留。' }; showSettings(); }
     });
     await editorWindow.loadURL(host.EDITOR_URL);
-  } else if (reload || editorCrashed) await editorWindow.loadURL(host.EDITOR_URL);
+  } else if (editorCrashed) await editorWindow.loadURL(host.EDITOR_URL);
   editorCrashed = false;
   editorWindow.show(); editorWindow.focus();
-  if (smoke) await finishSmoke();
 }
 
 async function restart() {
@@ -70,9 +69,10 @@ async function restart() {
       status.health = health;
       if (!health.available && !smoke) showSettings();
     }).catch(error => { if (engine.service === service) status.health = { available: false, error: error.message }; });
-    await showEditor(true);
+    await showEditor();
     if (settingsWindow && !status.health.available && status.health.checking) settingsWindow.hide();
     else if (settingsWindow && status.health.available) settingsWindow.close();
+    if (smoke) await finishSmoke();
     return { ok: true };
   } catch (error) {
     if (error.name === 'AbortError' || quitting) return { ok: false };
@@ -189,14 +189,27 @@ function installIPC() {
     if (!settingsWindow || event.sender !== settingsWindow.webContents || event.senderFrame !== settingsWindow.webContents.mainFrame || !host.isSettingsURL(event.senderFrame.url)) throw new Error('此操作只允许在 AnyVis 运行环境窗口中执行。');
     return handler(payload);
   });
-  handle('status', () => ({ ...status, pythonPath: settings.pythonPath }));
+  handle('status', () => ({ ...status, health: engine.service?.health ?? status.health, pythonPath: settings.pythonPath }));
   handle('choose-python', async () => {
     const result = await dialog.showOpenDialog(settingsWindow, { title: '选择安装了 Manim 的 Python', properties: ['openFile'], ...(process.platform === 'win32' ? { filters: [{ name: 'Python', extensions: ['exe'] }] } : {}) });
     return result.canceled ? null : result.filePaths[0] || null;
   });
-  handle('save', async value => { settings = await store.save(value); status.warning = undefined; await restart(); return { ok: true }; });
-  handle('retry', () => restart());
-  handle('editor', async () => { await showEditor(true); settingsWindow?.hide(); return { ok: true }; });
+  async function recheck() {
+    if (!engine.service) return restart();
+    const service = engine.service;
+    const health = await service.recheckHealth();
+    if (engine.service !== service || quitting) return { ok: false };
+    if (health.available) { await showEditor(); settingsWindow?.hide(); }
+    return { ok: true };
+  }
+  handle('save', async value => {
+    const previous = settings.pythonPath;
+    settings = await store.save(value);
+    status.warning = undefined;
+    return settings.pythonPath === previous ? recheck() : restart();
+  });
+  handle('retry', recheck);
+  handle('editor', async () => { await showEditor(); settingsWindow?.hide(); return { ok: true }; });
 }
 
 async function initialize() {

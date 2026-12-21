@@ -1,9 +1,25 @@
 import type { BackgroundMusic, Project } from './core/types';
 import { validateProject } from './core/project';
+import { draftSignature, isStudioWorkspace, workspaceMatches } from './blocks/workspace-state';
 
 const CURRENT = 'anyvis.studio.v2.current';
 const LIBRARY = 'anyvis.studio.v2.projects';
 const DEFAULT_MUSIC = 'anyvis.studio.defaultMusic';
+export const PROJECT_FILE_LIMIT = 8 * 1024 * 1024;
+
+/** Nested Blockly next links can make indentation alone exceed the import
+ * limit. Use the same UTF-8 payload for standalone JSON and ZIP manifests. */
+export function projectFileBytes(project: Project, { measureOnly = false } = {}) {
+  const saved = project.name.trim() ? project : { ...project, name: '未命名动画' };
+  // A draft can have compiler errors, but the file must pass the import schema.
+  // The capacity indicator also runs while the author is still editing a field.
+  if (!measureOnly) validateProject(saved);
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(saved, null, 2));
+  if (bytes.length > PROJECT_FILE_LIMIT) bytes = encoder.encode(JSON.stringify(saved));
+  if (!measureOnly && bytes.length > PROJECT_FILE_LIMIT) throw Error('项目文件超过 8 MB，请拆分项目后保存。');
+  return bytes;
+}
 export function readDefaultMusic(): BackgroundMusic {
   try { return localStorage.getItem(DEFAULT_MUSIC) === 'none' ? 'none' : 'piano'; }
   catch { return 'piano'; }
@@ -14,6 +30,17 @@ export function withDefaultMusic(project: Project): Project {
   return { ...project, scene: { ...project.scene, backgroundMusic: readDefaultMusic(), musicGainDb: -18 } };
 }
 export interface SavedProject { project: Project; savedAt: number }
+/** Files without layout data acquire a generated workspace when first opened.
+ * Reuse that local layout, but never skip a decision about actual drafts. */
+export function canReuseLocalProject(local: Project, incoming: Project): boolean {
+  const existing = validateProject(local);
+  const saved = existing.workspace;
+  if (incoming.workspace === undefined && isStudioWorkspace(saved) && !saved.recovery
+    && workspaceMatches(saved, existing.actions) && draftSignature(saved) === '[]') {
+    delete existing.workspace;
+  }
+  return JSON.stringify(existing) === JSON.stringify(validateProject(incoming));
+}
 export function readProjects(): SavedProject[] {
   try {
     const list = JSON.parse(localStorage.getItem(LIBRARY) || '[]');
@@ -40,13 +67,24 @@ export function saveProject(project: Project) {
   localStorage.setItem(LIBRARY, JSON.stringify([{ project: valid, savedAt: Date.now() }, ...items]));
   localStorage.setItem(CURRENT, JSON.stringify(valid));
 }
+/** The current work has already been saved. Do not switch the editor until the
+ * new copy fits in both records. Roll back the extra library entry on failure. */
+export function saveImportedCopy(project: Project) {
+  const previous = localStorage.getItem(LIBRARY);
+  if (readProjects().some(item => item.project.id === project.id)) throw Error('副本 ID 已存在，请重试。');
+  try { saveProject(project); }
+  catch (error) {
+    if (previous !== null && localStorage.getItem(LIBRARY) !== previous) localStorage.setItem(LIBRARY, previous);
+    throw error;
+  }
+}
 /** Fall back only when reading the editor fails, never after a partial storage write. */
 export function saveLatestProject(snapshot: () => Project | undefined, fallback: Project) {
   let latest = fallback;
   try { latest = snapshot() || fallback; } catch { /* Keep the last valid editor state. */ }
   saveProject(latest);
 }
-export function downloadText(name: string, text: string, type = 'application/json') {
+export function downloadText(name: string, text: string | Uint8Array<ArrayBuffer>, type = 'application/json') {
   const url = URL.createObjectURL(new Blob([text], { type }));
   const link = document.createElement('a'); link.href = url; link.download = name; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);

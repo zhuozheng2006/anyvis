@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import type { Project } from './core/types';
+import { expansionError } from './core/project';
 import {
   buildStoryboard,
   exportYouTubeChapters,
@@ -19,6 +20,7 @@ interface StoryboardModalProps {
   onClose: () => void;
   project: Project;
   onApply: (nextProject: Project) => void;
+  onShowBlocks?: (id: string) => void;
 }
 
 export const StoryboardModal: React.FC<StoryboardModalProps> = ({
@@ -26,6 +28,7 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   onClose,
   project,
   onApply,
+  onShowBlocks,
 }) => {
   const [chapters, setChapters] = useState<StoryboardChapter[]>([]);
   const [newChapterTime, setNewChapterTime] = useState<number>(5.0);
@@ -34,19 +37,18 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   const [copiedYt, triggerCopiedYt, resetCopiedYt] = useTransientFlag(2000, isOpen);
   const [copiedPy, triggerCopiedPy, resetCopiedPy] = useTransientFlag(2000, isOpen);
   useDialogEscape(isOpen, onClose);
+  const overBudget = useMemo(() => isOpen ? expansionError(project.actions) : undefined, [isOpen, project.actions]);
+  const totalDuration = useMemo(() => isOpen && !overBudget ? estimateProjectDuration(project) ?? 0 : 0, [isOpen, project, overBudget]);
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && !overBudget) {
       setChapters(buildStoryboard(project));
-      const total = estimateProjectDuration(project);
-      setNewChapterTime(total > 0 ? Math.min(10, Math.round((total / 2) * 10) / 10) : 0);
+      setNewChapterTime(totalDuration > 0 ? Math.min(10, Math.round((totalDuration / 2) * 10) / 10) : 0);
       setChapterError('');
       resetCopiedYt();
       resetCopiedPy();
     }
-  }, [isOpen, project, resetCopiedYt, resetCopiedPy]);
-
-  const totalDuration = useMemo(() => estimateProjectDuration(project), [project]);
+  }, [isOpen, project, resetCopiedYt, resetCopiedPy, overBudget, totalDuration]);
 
   const rebuildChaptersWithEdits = (
     currentChapters: StoryboardChapter[],
@@ -175,6 +177,20 @@ export const StoryboardModal: React.FC<StoryboardModalProps> = ({
   };
 
   if (!isOpen) return null;
+  if (overBudget) return (
+    <div className="storyboard-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-label="分镜暂不能展开">
+      <div className="storyboard-modal storyboard-budget-error" onClick={e => e.stopPropagation()}>
+        <div className="storyboard-header">
+          <h2>分镜暂不能展开</h2>
+          <button className="storyboard-close-btn" onClick={onClose} title="关闭">✕</button>
+        </div>
+        <div className="storyboard-body" role="alert">{overBudget.message}</div>
+        {onShowBlocks && <div className="storyboard-footer">
+          <button className="btn-primary" onClick={() => { onClose(); onShowBlocks(overBudget.blockId); }}>定位重复积木</button>
+        </div>}
+      </div>
+    </div>
+  );
 
   const ytText = exportYouTubeChapters(chapters);
   const pyCode = generateManimSectionPythonCode(chapters, project);

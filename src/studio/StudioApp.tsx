@@ -10,10 +10,10 @@ import { createEmptyProject, validateProject } from './core/project';
 import { StudioBlocks, type StudioBlocksHandle } from './blocks/StudioBlocks';
 import { templateCatalog, getTemplate } from './templates';
 import { api, startRender, type EngineHealth, type RenderJob } from './api';
-import { downloadText, fileName, readCurrent, readProjects, saveLatestProject, saveProject, withDefaultMusic } from './storage';
+import { canReuseLocalProject, downloadText, fileName, PROJECT_FILE_LIMIT, projectFileBytes, readCurrent, readProjects, saveImportedCopy, saveLatestProject, saveProject, withDefaultMusic } from './storage';
 import { builtinPreview, type VideoPreview } from './previews';
 import { ObjectManager } from './ObjectManager';
-import { SavedProjects } from './SavedProjects';
+import { ImportConflict, SavedProjects } from './SavedProjects';
 import { MusicSettings } from './MusicSettings';
 import { appendAction, flattenActions, managedObject, updateAction } from './authoring';
 import { projectHistory } from './project-history';
@@ -63,7 +63,8 @@ const PolarParametricModal = deferredDialog(async () => ({ default: (await impor
 const Vector3DPlaygroundModal = deferredDialog(async () => ({ default: (await import('./Vector3DPlaygroundModal')).Vector3DPlaygroundModal }), '三维向量工作台');
 const ShortcutsHelpModal = deferredDialog(async () => ({ default: (await import('./ShortcutsHelpModal')).ShortcutsHelpModal }), '快捷键帮助');
 
-type Modal = 'templates' | 'projects' | 'settings' | 'help' | 'ai' | 'export' | null;
+type Modal = 'templates' | 'projects' | 'import' | 'settings' | 'help' | 'ai' | 'export' | null;
+const engineUnavailable = '渲染引擎尚未就绪。请使用 AnyVis 启动器，或在下方重新检查环境。';
 const fmt = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`;
 function allActions(actions: Action[]): Action[] { return actions.flatMap(a => [a, ...allActions(a.children || []), ...(a.branches || []).flatMap(allActions)]); }
 function initialProject(): Project { return readCurrent() || withDefaultMusic(getTemplate('first-animation') || createEmptyProject()); }
@@ -89,6 +90,7 @@ export default function StudioApp() {
   const [projectSession, setProjectSession] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [timelineOccurrence, setTimelineOccurrence] = useState<string>();
   const [modal, setModal] = useState<Modal>(null);
   const [editorTab, setEditorTab] = useState<'blocks' | 'timeline' | 'code'>('blocks');
   const [autoPreview, setAutoPreview] = useState(true);
@@ -158,12 +160,22 @@ export default function StudioApp() {
   const detachedPlayhead = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   const importRequest = useRef(0);
+  const [conflict, setConflict] = useState<{ local: Project; incoming: Project } | null>(null);
+  const closeModal = useCallback(() => {
+    importRequest.current++;
+    setConflict(null);
+    setModal(null);
+  }, []);
   const stage = useRef<HTMLDivElement>(null);
   const requestCounter = useRef(0);
   const pendingFinal = useRef(false);
   const pendingManualRender = useRef<'preview' | 'final' | null>(null);
   const aiAbort = useRef<AbortController | null>(null);
   const healthTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const healthRequest = useRef(0);
+  const engineInstance = useRef<string | undefined>(undefined);
+  const revealTarget = useRef({ selected, editorTab });
+  revealTarget.current = { selected, editorTab };
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     importRequest.current++;
@@ -173,7 +185,7 @@ export default function StudioApp() {
     if (highlightTimer.current) clearTimeout(highlightTimer.current);
     highlightTimer.current = setTimeout(() => {
       highlightTimer.current = null;
-      editor.current?.highlight(id);
+      if (revealTarget.current.editorTab === 'blocks' && revealTarget.current.selected === id) editor.current?.highlight(id);
     }, 40);
   }, []);
   const currentRevision = revisionOf(project);
@@ -282,7 +294,7 @@ export default function StudioApp() {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = requestAnimationFrame(() => {
       const dialog = document.querySelector<HTMLElement>('.studio-modal');
-      dialog?.querySelector<HTMLElement>('input:not([type="hidden"]), textarea, select, button')?.focus();
+      dialog?.querySelector<HTMLElement>(modal === 'import' ? '.primary' : 'input:not([type="hidden"]), textarea, select, button')?.focus();
     });
     const trap = (event: KeyboardEvent) => {
       if (event.key !== 'Tab') return;
@@ -296,27 +308,66 @@ export default function StudioApp() {
     return () => { cancelAnimationFrame(frame); document.removeEventListener('keydown', trap); if (previous?.isConnected) previous.focus(); };
   }, [modal]);
 
-  const checkHealth = useCallback(async (): Promise<void> => {
+  const checkHealth = useCallback(async (manual = false): Promise<void> => {
+    const request = ++healthRequest.current;
     if (healthTimer.current) clearTimeout(healthTimer.current);
-    try { const result = await api<EngineHealth>('/api/health'); setHealth(result); setHealthError('');
-      if (result.checking) healthTimer.current = setTimeout(() => void checkHealth(), 800);
+    if (manual) {
+      setHealthError('');
+      setHealth({ available: false, checking: true });
     }
-    catch (error) { setHealth(null); setHealthError((error as Error).message); }
+    try {
+      const result = await api<EngineHealth>('/api/health', manual ? { method: 'POST' } : {});
+      if (request !== healthRequest.current) return;
+      // The desktop editor survives a Python-path change. Only the old
+      // service's job IDs and cached URLs become invalid.
+      if (engineInstance.current && result.instanceId !== engineInstance.current) {
+        requestCounter.current++;
+        pendingFinal.current = false;
+        setJob(null);
+        setVideo(previous => previous?.builtin ? previous : null);
+        setPlaying(false);
+      }
+      engineInstance.current = result.instanceId;
+      setHealth(result); setHealthError('');
+      if (result.available) setRenderError(message => message === engineUnavailable ? '' : message);
+      if (result.checking) healthTimer.current = setTimeout(() => void checkHealth(), 800);
+    } catch (error) {
+      if (request !== healthRequest.current) return;
+      setHealth(null); setHealthError((error as Error).message);
+    }
   }, []);
-  useEffect(() => { void checkHealth(); return () => { if (healthTimer.current) clearTimeout(healthTimer.current); }; }, [checkHealth]);
+  useEffect(() => {
+    const refresh = () => void checkHealth();
+    refresh();
+    if (location.protocol === 'anyvis:') window.addEventListener('focus', refresh);
+    return () => {
+      healthRequest.current++;
+      if (healthTimer.current) clearTimeout(healthTimer.current);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [checkHealth]);
 
-  const acceptJob = useCallback((next: RenderJob, renderQuality: 'preview' | 'final') => {
-    if (next.revision && next.revision !== revisionRef.current) return;
+  const acceptJob = useCallback((next: RenderJob, renderQuality: 'preview' | 'final', expectedId?: string) => {
+    // Stale requests are discarded by the caller. A bad response to the live
+    // request must leave the queued state, or no poll can ever start.
+    if (!next?.id || typeof next.id !== 'string' || !/^[\w-]+$/.test(next.id)
+      || (expectedId && next.id !== expectedId) || next.revision !== revisionRef.current
+      || !['queued', 'running', 'done', 'error', 'cancelled'].includes(next.status)
+      || (next.status === 'done' && !next.videoUrl)) {
+      throw Error('渲染服务返回的任务或版本无效，请重试。');
+    }
     setJob(next);
     if (next.status === 'done' && next.videoUrl) {
-      setVideo({ url: next.videoUrl, poster: next.posterUrl, revision: next.revision || revisionRef.current, quality: renderQuality, format: next.videoUrl.endsWith('.webm') ? 'webm' : 'mp4' });
+      setVideo({ url: next.videoUrl, poster: next.posterUrl, revision: next.revision, quality: renderQuality, format: next.videoUrl.endsWith('.webm') ? 'webm' : 'mp4' });
       setRenderError('');
       if (player.current?.getAttribute('src') !== next.videoUrl) {
         loadedPlayer.current = null;
         setVideoDuration(0);
         setPlaying(false);
       }
-      if (renderQuality === 'final' && pendingFinal.current) { pendingFinal.current = false; setModal('export'); }
+      if (renderQuality === 'final' && pendingFinal.current) { pendingFinal.current = false; setModal(open => open ?? 'export'); }
+    } else if (next.status === 'cancelled') {
+      pendingFinal.current = false;
     } else if (next.status === 'error') {
       pendingFinal.current = false;
       setRenderError(next.error || next.message || '渲染未完成，请检查积木和环境。');
@@ -332,7 +383,7 @@ export default function StudioApp() {
     } catch (error) { setRenderError((error as Error).message); return; }
     if (errors.length) { setRenderError('先修正下方标出的积木，再生成预览。'); return; }
     if (compiled.requiresTrust && !trusted) { setRenderError('作品包含 Python 扩展或需要本机权限的 API 调用。请在“代码”页检查内容，并允许本次作品运行代码后再预览。'); setEditorTab('code'); return; }
-    if (!health?.available) { setRenderError('渲染引擎尚未就绪。请使用 AnyVis 启动器，或在下方重新检查环境。'); return; }
+    if (!health?.available) { setRenderError(engineUnavailable); return; }
     const compatibilityError = engineCompatibilityError(health);
     if (compatibilityError) { setRenderError(compatibilityError); return; }
     pendingFinal.current = renderQuality === 'final';
@@ -346,7 +397,7 @@ export default function StudioApp() {
         if (next.id) void api(`/api/jobs/${next.id}`, { method: 'DELETE' }).catch(() => {});
         return;
       }
-      acceptJob({ ...next, revision: next.revision || revision }, renderQuality);
+      acceptJob(next, renderQuality);
     } catch (error) {
       if (request !== requestCounter.current) return;
       pendingFinal.current = false; setRenderError((error as Error).message); setJob(null);
@@ -361,12 +412,19 @@ export default function StudioApp() {
     return () => clearTimeout(timer);
   }, [currentRevision]);
 
+  // Re-enabling automatic previews should never replace an up-to-date local
+  // render (including an HD export). Manual re-renders remain available.
+  const renderedCurrent = currentVideo && !video.builtin;
   useEffect(() => {
     if (!autoPreview || !health?.available || errors.length || compiled.requiresTrust || !project.actions.length) return;
-    if (pendingFinal.current) return;
-    const timer = setTimeout(() => { if (!pendingFinal.current) void renderRef.current('preview'); }, 1400);
+    if (renderedCurrent || pendingFinal.current) return;
+    const timer = setTimeout(() => {
+      const job = jobRef.current;
+      if (pendingFinal.current || (job?.revision === currentRevision && (job.status === 'queued' || job.status === 'running'))) return;
+      void renderRef.current('preview');
+    }, 1400);
     return () => clearTimeout(timer);
-  }, [currentRevision, autoPreview, health?.available, errors.length, compiled.requiresTrust, project.actions.length]);
+  }, [currentRevision, renderedCurrent, autoPreview, health?.available, errors.length, compiled.requiresTrust, project.actions.length]);
 
   useEffect(() => {
     if (!job?.id || !running) return;
@@ -376,7 +434,7 @@ export default function StudioApp() {
       try {
         const next = await api<RenderJob>(`/api/jobs/${job.id}`);
         if (!active || generation !== requestCounter.current) return;
-        acceptJob({ ...next, revision: next.revision || job.revision }, activeQuality);
+        acceptJob(next, activeQuality, job.id);
         if (next.status === 'running' || next.status === 'queued') timer = setTimeout(poll, 650);
       } catch (error) { if (active && generation === requestCounter.current) { pendingFinal.current = false; setRenderError((error as Error).message); setJob(null); } }
     };
@@ -390,26 +448,31 @@ export default function StudioApp() {
     setJob(previous => previous?.id === target?.id ? { ...previous!, status: 'cancelled', message: '已停止渲染' } : previous);
     if (target?.id) { try { await api(`/api/jobs/${target.id}`, { method: 'DELETE' }); } catch (error) { notify(`停止请求未送达：${(error as Error).message}`); } }
   }, [notify]);
-  const replaceProject = useCallback((next: Project) => {
+  const replaceProject = useCallback((next: Project, isCopy = false) => {
     try { saveProject(editor.current?.snapshot() || projectRef.current); }
     catch { setSaveError('当前作品保存失败，请先导出项目文件，再切换作品。'); notify('暂未切换：请先导出当前作品，避免丢失修改。'); return false; }
-    importRequest.current++;
+    if (isCopy) {
+      try { saveImportedCopy(next); }
+      catch { notify('暂未切换：无法保存副本，请检查本机存储空间。原作已保留。'); return false; }
+    }
+    closeModal();
     const previous = jobRef.current;
     requestCounter.current++; pendingFinal.current = false;
     if (previous?.id && ['running', 'queued'].includes(previous.status)) void api(`/api/jobs/${previous.id}`, { method: 'DELETE' }).catch(() => {});
     aiAbort.current?.abort(); aiAbort.current = null; setAiLoading(false); setAiCandidate(null);
     dispatchProject({ type: 'replace', value: next }); setSelected(null); setSelectedIds([]); setTrusted(false); setVideo(builtinPreview(next, revisionOf(next))); setJob(null); setRenderError('');
+    setTimelineOccurrence(undefined);
     setProjectSession(session => session + 1);
     loadedPlayer.current = null;
     detachedPlayhead.current = false;
-    updatePlayhead(0); setVideoDuration(0); setPlaying(false); setModal(null); setEditorTab('blocks');
+    updatePlayhead(0); setVideoDuration(0); setPlaying(false); setEditorTab('blocks');
     return true;
-  }, [notify, updatePlayhead]);
+  }, [notify, updatePlayhead, closeModal]);
   const exportProject = useCallback(async () => {
     try {
       const latest = editor.current?.snapshot() || projectRef.current;
       if (latest.assets?.length) await downloadProjectBundle(latest);
-      else downloadText(`${fileName(latest.name)}.anyvis.json`, JSON.stringify(latest, null, 2));
+      else downloadText(`${fileName(latest.name)}.anyvis.json`, projectFileBytes(latest));
       notify('项目已导出，可在任何 AnyVis 中继续编辑。');
     } catch (error) { notify(`保存失败：${(error as Error).message}`); }
   }, [notify]);
@@ -460,10 +523,10 @@ export default function StudioApp() {
         if (!v) flushEditorSnapshot();
         return !v;
       }),
-      closeStudioDialog: () => setModal(null),
+      closeStudioDialog: closeModal,
     });
     window.addEventListener('keydown', listener, true); return () => window.removeEventListener('keydown', listener, true);
-  }, [exportProject, undoProject, redoProject, flushEditorSnapshot]);
+  }, [exportProject, undoProject, redoProject, flushEditorSnapshot, closeModal]);
   const captureVideoFrame = useCallback(() => {
     const vid = player.current;
     if (!vid || !vid.videoWidth || !vid.videoHeight) {
@@ -494,27 +557,49 @@ export default function StudioApp() {
       else downloadText(`${fileName(latest.name)}.py`, exportStandalonePython(latest), 'text/x-python');
     } catch (error) { notify((error as Error).message); }
   };
-  const importFile = async (file?: File) => {
+  const importFile = async ([file, ...parts]: File[]) => {
     if (!file) return;
+    setNotice('');
     const request = ++importRequest.current;
     // Reset before waiting so choosing the same file again starts a new request.
     if (input.current) input.current.value = '';
     try {
-      if (file.name.toLowerCase().endsWith('.zip')) {
-        const imported = await importProjectBundle(file);
+      const zip = file.name.toLowerCase().endsWith('.zip');
+      if (parts.length && (!zip || parts.some(part => !part.name.toLowerCase().endsWith('.zip')))) {
+        throw Error('一次只能打开一个作品。分卷备份请同时选择该作品的全部 ZIP 文件。');
+      }
+      let incoming: Project;
+      if (zip) {
+        incoming = parts.length ? await importProjectBundle(file, parts) : await importProjectBundle(file);
+      } else {
+        if (file.size > PROJECT_FILE_LIMIT) throw new Error('项目文件过大，请选择 8 MB 以内的 .anyvis.json。');
+        const text = await file.text();
         if (request !== importRequest.current) return;
-        if (replaceProject(imported)) notify('已打开项目和全部素材。');
+        const value = JSON.parse(text);
+        if (!value || typeof value !== 'object' || Array.isArray(value) || value.schemaVersion !== 2) throw new Error('这是旧版课件或其他格式。旧课件可用 ?legacy=1 打开；新版请导入 v2 积木项目。原文件没有被修改。');
+        incoming = validateProject(value);
+      }
+      if (request !== importRequest.current) return;
+      // Re-read after asynchronous I/O. A render revision omits markers, title
+      // and disconnected blocks, all of which belong to the saved work.
+      const active = editor.current?.snapshot() || projectRef.current;
+      const local = active.id === incoming.id ? active : readProjects().find(item => item.project.id === incoming.id)?.project;
+      if (local && !canReuseLocalProject(local, incoming)) {
+        setConflict({ local, incoming }); setModal('import');
         return;
       }
-      if (file.size > 8 * 1024 * 1024) throw new Error('项目文件过大，请选择 8 MB 以内的 .anyvis.json。');
-      const text = await file.text();
-      if (request !== importRequest.current) return;
-      const value = JSON.parse(text);
-      if (!value || typeof value !== 'object' || Array.isArray(value) || value.schemaVersion !== 2) throw new Error('这是旧版课件或其他格式。旧课件可用 ?legacy=1 打开；新版请导入 v2 积木项目。原文件没有被修改。');
-      if (replaceProject(validateProject(value))) notify('已打开项目。');
+      if (active.id === incoming.id) { closeModal(); notify('当前已是这个版本。'); return; }
+      if (replaceProject(local ?? incoming)) notify(zip ? '已打开项目和全部素材。' : '已打开项目。');
     } catch (error) {
       if (request === importRequest.current) notify(`打开失败：${(error as Error).message}`);
     }
+  };
+  const openImportedCopy = () => {
+    if (!conflict) return;
+    const { incoming } = conflict;
+    const suffix = '（副本）';
+    const copy = { ...incoming, id: crypto.randomUUID(), name: incoming.name.slice(0, 120 - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix };
+    if (replaceProject(copy, true)) notify('已打开副本，本机原作已保留。');
   };
   const chooseStep = (id: string) => { setSelected(id); setSelectedIds(id ? [id] : []); setEditorTab('blocks'); scheduleHighlight(id); };
   const switchView = (tab: 'blocks' | 'timeline' | 'code') => {
@@ -850,9 +935,10 @@ export default function StudioApp() {
           <QuickAddToolbar onAdd={addObject} />
         </div>
         <div className="workspace-content" style={{ display: editorTab === 'blocks' ? 'flex' : 'none' }}>
-          <StudioBlocks animationOnly onUndo={undoProject} onRedo={redoProject} ref={editor} project={project} onChange={setProject} onSelect={id => { setSelected(id); setSelectedIds(id ? [id] : []); }} selectedBlockId={selected || undefined} highlightedBlockId={job?.blockId} onWorkspaceError={message => setRenderError(message || '')}/>
+          <StudioBlocks key={projectSession} animationOnly onUndo={undoProject} onRedo={redoProject} ref={editor} project={project} onChange={setProject} onSelect={id => { setSelected(id); setSelectedIds(id ? [id] : []); }} selectedBlockId={selected || undefined} highlightedBlockId={job?.blockId} onWorkspaceError={message => setRenderError(message || '')}/>
         </div>
-        {editorTab === 'timeline' && <Timeline onMusicSettings={() => setModal('settings')} project={project} selectedId={selected} selectedIds={selectedIds} onSelectIds={setSelectedIds} time={time} playing={playing} canPlay={!!video} onPlay={play} onChange={setProject} onSelect={id => { setSelected(id); setSelectedIds(id ? [id] : []); }} onShowBlocks={chooseStep} onSeek={seek} onError={notify}/>}
+        {editorTab === 'timeline' && <Timeline initialOccurrence={timelineOccurrence} onOccurrenceChange={setTimelineOccurrence}
+          onMusicSettings={() => setModal('settings')} project={project} selectedId={selected} selectedIds={selectedIds} onSelectIds={setSelectedIds} time={time} playing={playing} canPlay={!!video} onPlay={play} onChange={setProject} onSelect={id => { setSelected(id); setSelectedIds(id ? [id] : []); }} onShowBlocks={chooseStep} onSeek={seek} onError={notify}/>}
         {editorTab === 'code' && <div className="python-view"><div className="code-intro"><div><strong>生成的 Manim 源码 · 只读</strong><p>在对象管理器、积木或时间轴中修改，代码会同步更新。</p></div><div style={{ display: 'flex', gap: '8px' }}><button className="small-button" onClick={async () => { if (await copyTextToClipboard(compiled.code)) notify('已复制 Manim 源码到剪贴板！'); else notify('复制失败，请手动选取代码。'); }} title="复制完整 Manim Python 源码到剪贴板"><Copy size={14}/> 复制代码</button><button className="small-button" disabled={!!errors.length} onClick={() => void exportSource()}><Download size={14}/> {project.assets?.length ? '导出源码与素材' : '导出 .py'}</button></div></div><CodeMirror className="generated-code" value={compiled.code} editable={false} readOnly height="100%" basicSetup={{ lineNumbers: true, foldGutter: true }} theme="light"/>{compiled.requiresTrust && <label className="trust-code"><input type="checkbox" checked={trusted} onChange={e => setTrusted(e.target.checked)}/> 我已检查此作品的 Python 扩展及 API 调用，允许它在本机运行。</label>}</div>}
         <div className="workspace-footer"><span>{flattened.length} 个积木<span className="footer-separator">·</span>{project.scene.dimension === '3d' ? '三维场景' : '二维场景'}</span><span>{compiled.duration === null ? '动态时长' : `约 ${compiled.duration.toFixed(1)} 秒`}<span className="footer-separator">·</span>Manim 原生动画</span></div>
       </section>
@@ -1060,21 +1146,23 @@ export default function StudioApp() {
       } inspector={
         <section className="object-manager-panel" aria-label="对象管理器" onPointerDownCapture={() => {
           const latest = editor.current?.snapshot();
-          if (latest && JSON.stringify(latest.actions) !== JSON.stringify(projectRef.current.actions)) setProject(latest);
+          if (latest && (JSON.stringify(latest.actions) !== JSON.stringify(projectRef.current.actions)
+            || JSON.stringify(latest.workspace) !== JSON.stringify(projectRef.current.workspace))) setProject(latest);
         }}>
           {errors.length > 0 || renderError ? <div className="diagnostic-list" role="alert">{renderError && <div className="diagnostic"><strong>需要检查</strong><p>{renderError}</p></div>}{errors.map((error, i) => <button key={i} className="diagnostic" onClick={() => error.blockId && chooseStep(error.blockId)}><strong>动作或参数需要调整</strong><p>{error.message}</p>{error.blockId && <span>定位动作 <ArrowRight size={12}/></span>}</button>)}</div> : null}
           <ObjectManager onMusicSettings={() => setModal('settings')} project={project} selectedId={selectedObjectId} onSelect={id => { setSelected(id); setSelectedIds(id ? [id] : []); }} onChange={setProject} onAdd={addObject} onError={notify}/>
         </section>
       } status={
-        <div className="engine-status"><span className={health?.available ? 'engine-indicator ready' : 'engine-indicator'}/><span>{health?.available ? `Manim ${health.version || ''} 已连接` : healthError ? '渲染服务未连接' : health?.checking ? '正在检测 Manim 环境…' : health ? 'Manim 环境需要配置' : '连接渲染引擎…'}</span><button onClick={() => void checkHealth()} title={healthError || String(health?.error || health?.message || '')}>重新检查</button></div>
+        <div className="engine-status"><span className={health?.available ? 'engine-indicator ready' : 'engine-indicator'}/><span role="status">{health?.available ? `Manim ${health.version || ''} 已连接` : healthError ? '渲染服务未连接' : health?.checking ? '正在检测 Manim 环境…' : health ? 'Manim 环境需要配置' : '连接渲染引擎…'}</span><button disabled={health?.checking} onClick={() => void checkHealth(true)} title={healthError || String(health?.error || health?.message || '')}>重新检查</button></div>
       } />
     {saveError && <div className="save-warning">{saveError}<button onClick={exportProject}>导出项目</button></div>}
     {notice && <div className="studio-toast" role="status"><Check size={16}/>{notice}</div>}
-    <input ref={input} type="file" accept=".json,.anyvis,.zip" hidden onChange={e => void importFile(e.target.files?.[0])}/>
+    <input ref={input} type="file" accept=".json,.anyvis,.zip" multiple hidden onChange={e => void importFile(Array.from(e.target.files || []))}/>
 
-    {modal && <div className="modal-backdrop" onMouseDown={e => { if (e.button === 0 && e.target === e.currentTarget) setModal(null); }}><section className={`studio-modal modal-${modal}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-heading"><div><span className="modal-eyebrow">ANYVIS STUDIO</span><h2 id="modal-title">{({ templates: '从一个好想法开始', projects: '我的作品', settings: '画面设置', help: '让你的第一段动画动起来', ai: '和 AI 一起创作', export: '把作品带出去' })[modal]}</h2></div><button className="icon-button" aria-label="关闭对话框" onClick={() => setModal(null)}><X size={20}/></button></div>
+    {modal && <div className="modal-backdrop" onMouseDown={e => { if (e.button === 0 && e.target === e.currentTarget) closeModal(); }}><section className={`studio-modal modal-${modal}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-heading"><div><span className="modal-eyebrow">ANYVIS STUDIO</span><h2 id="modal-title">{({ templates: '从一个好想法开始', projects: '我的作品', import: '保留本机作品', settings: '画面设置', help: '让你的第一段动画动起来', ai: '和 AI 一起创作', export: '把作品带出去' })[modal]}</h2></div><button className="icon-button" aria-label="关闭对话框" onClick={closeModal}><X size={20}/></button></div>
       {modal === 'templates' && <><p className="modal-description">每个示例都由可编辑的积木组成。改一个参数，就能看到新的结果。</p><div className="gallery-toolbar"><div className="gallery-search"><Search size={16}/><input aria-label="搜索示例" placeholder="搜索几何、函数、三维…" value={gallerySearch} onChange={e => setGallerySearch(e.target.value)}/></div><button className="small-button" onClick={() => replaceProject(withDefaultMusic(createEmptyProject()))}><FilePlus2 size={15}/> 空白作品</button></div><div className="template-grid">{templateCatalog.filter(t => `${t.title} ${t.description} ${t.category}`.toLowerCase().includes(gallerySearch.trim().toLowerCase())).map(t => <button className="template-card" key={t.id} onClick={() => { const next = getTemplate(t.id); if (next) replaceProject(withDefaultMusic(next)); }}><div className="template-image"><img src={t.thumbnail} alt=""/><span>{t.category}</span></div><div className="template-info"><h3>{t.title}<ArrowRight size={16}/></h3><p>{t.description}</p><small>打开并编辑积木 <span>→</span></small></div></button>)}</div><p className="modal-footnote">封面是内容示意图，舞台预览使用真实 Manim 渲染。当前作品已自动保留在“我的作品”。</p></>}
-      {modal === 'projects' && <><p className="modal-description">作品自动保存在当前浏览器或桌面应用中。保存项目文件，可以备份或换一台电脑继续创作。</p><div className="project-library-actions"><button className="small-button" onClick={() => input.current?.click()}><Upload size={15}/> 打开项目文件</button><button className="small-button primary" onClick={() => replaceProject(withDefaultMusic(createEmptyProject()))}><Plus size={15}/> 新建作品</button></div><SavedProjects items={savedProjectItems} currentProject={project} onOpen={replaceProject} onContinue={() => setModal(null)} /></>}
+      {modal === 'import' && conflict && <ImportConflict {...conflict} onCopy={openImportedCopy} onCancel={closeModal}/>}
+      {modal === 'projects' && <><p className="modal-description">作品自动保存在当前浏览器或桌面应用中。打开分卷备份时，请同时选择主卷和全部素材卷。</p><div className="project-library-actions"><button className="small-button" onClick={() => input.current?.click()}><Upload size={15}/> 打开项目文件</button><button className="small-button primary" onClick={() => replaceProject(withDefaultMusic(createEmptyProject()))}><Plus size={15}/> 新建作品</button></div><SavedProjects items={savedProjectItems} currentProject={project} onOpen={replaceProject} onContinue={closeModal} /></>}
       {modal === 'settings' && <div className="settings-grid"><label>场景类型<select value={project.scene.dimension} onChange={e => setProject(p => ({ ...p, scene: { ...p.scene, dimension: e.target.value as '2d' | '3d' } }))}><option value="2d">二维 · 几何、函数与公式</option><option value="3d">三维 · 空间与相机</option></select></label><label>渲染器<select value={project.scene.renderer || 'cairo'} onChange={e => setProject(p => ({ ...p, scene: { ...p.scene, renderer: e.target.value as 'cairo' | 'opengl' } }))}><option value="cairo">Cairo · 稳定的默认渲染</option><option value="opengl">OpenGL · 扩展 API，需要显卡环境支持</option></select></label><label>画面比例<select value={`${project.scene.width}x${project.scene.height}`} onChange={e => { const [width, height] = e.target.value.split('x').map(Number); setProject(p => ({ ...p, scene: { ...p.scene, width, height } })); }}>{!['1920x1080','1080x1080','1080x1920','1280x720'].includes(`${project.scene.width}x${project.scene.height}`) && <option value={`${project.scene.width}x${project.scene.height}`}>自定义 · {project.scene.width} × {project.scene.height}</option>}<option value="1920x1080">16:9 · 1920 × 1080</option><option value="1080x1080">1:1 · 1080 × 1080</option><option value="1080x1920">9:16 · 1080 × 1920</option><option value="1280x720">16:9 · 1280 × 720</option></select></label><label>动画帧率<select value={project.scene.fps} onChange={e => setProject(p => ({ ...p, scene: { ...p.scene, fps: Number(e.target.value) } }))}>{![24, 30, 60].includes(project.scene.fps) && <option value={project.scene.fps}>{project.scene.fps} fps · 自定义</option>}<option value={24}>24 fps</option><option value={30}>30 fps</option><option value={60}>60 fps</option></select></label><MusicSettings project={project} onChange={setProject} onError={notify}/><div className="math-theme-presets" role="group" aria-label="推荐画面主题预设"><span className="math-theme-label">主题预设：</span>{MATH_THEMES.map(theme => <button key={theme.bg} type="button" className={`math-theme-pill ${project.scene.background.toLowerCase() === theme.bg.toLowerCase() ? 'active' : ''}`} onClick={() => setProject(p => ({ ...p, scene: { ...p.scene, background: theme.bg } }))}><span className="math-theme-swatch" style={{ background: theme.bg }}/>{theme.name}</button>)}</div><div className="settings-color-field"><label htmlFor="scene-background">背景颜色</label><div className="color-input"><input id="scene-background" aria-label="背景颜色" type="color" value={project.scene.background} onChange={e => setProject(p => ({ ...p, scene: { ...p.scene, background: e.target.value } }))}/><code>{project.scene.background}</code></div><div className="background-swatches" role="group" aria-label="常用背景颜色">{COMMON_COLOURS.slice(0, 6).map(colour => <button key={colour.value} aria-label={`背景：${colour.name}`} title={colour.name} style={{ backgroundColor: colour.value }} onClick={() => setProject(p => ({ ...p, scene: { ...p.scene, background: colour.value } }))}/>)}</div></div><p className="settings-note">预览会降低分辨率以更快得到结果；预览与成片使用相同的 Manim 动画和求值帧率。</p><button className="primary-button settings-done" onClick={() => setModal(null)}>完成</button></div>}
       {modal === 'help' && <><p className="modal-description">不用写 Python，也可以制作真正的数学动画。</p><div className="guide-steps"><div><span>01</span><h3>添加图形</h3><p>点击“添加对象”或上方快捷按钮，创建图形、文字或坐标系。在右侧修改外观，在积木中设置出场方式。</p></div><div><span>02</span><h3>安排变化</h3><p>接上移动、旋转、变形等动作，选择要改变的对象。用“同时”和“重复”把多个动作组合起来。</p></div><div><span>03</span><h3>观看与导出</h3><p>自动预览会在修改后重新渲染。播放确认效果，再导出视频；保存项目后仍可继续修改。</p></div></div><div className="guide-shortcuts"><span><kbd>⌘ / Ctrl</kbd> + <kbd>S</kbd> 保存项目</span><span><kbd>⌘ / Ctrl</kbd> + <kbd>Enter</kbd> 更新预览</span></div><button className="primary-button" onClick={() => setModal('templates')}>选一个示例开始 <ArrowRight size={15}/></button></>}
       {modal === 'export' && <><p className="modal-description">视频用于分享，项目保留可编辑的积木，Python 源码可以直接交给 Manim。</p><div className="export-options"><button onClick={exportProject}><Save size={22}/><span><strong>保存积木项目</strong><small>.anyvis.json / .zip · 含图片与配音素材</small></span><Download size={16}/></button><button disabled={!!errors.length} onClick={() => void exportSource()}><Code2 size={22}/><span><strong>导出 Manim 源码</strong><small>.py / .zip · Python 与所需素材</small></span><Download size={16}/></button></div><div className="video-export"><h3><Clapperboard size={19}/> 导出视频</h3><label>画质<select value={quality} onChange={e => setQuality(e.target.value as 'preview' | 'final')}><option value="preview">快速预览 · 较小分辨率</option><option value="final">成片 · {project.scene.width} × {project.scene.height} / {project.scene.fps} fps</option></select></label>{video && currentVideo && video.quality === quality ? <a className="primary-button" href={video.url} download={`${fileName(project.name)}.${video.format}`} ><Download size={16}/> 下载视频</a> : <button className="primary-button" disabled={running || !!errors.length} onClick={() => { void render(quality); }}>{running ? <Loader2 className="spin" size={16}/> : <Clapperboard size={16}/>} {running ? '正在生成视频…' : '生成视频'}</button>}{running && <p className="muted-small">{job?.message || '正在渲染'} · 完成后可在这里下载。</p>}{renderError && <p className="inline-error">{renderError}</p>}</div></>}
@@ -1498,6 +1586,7 @@ export default function StudioApp() {
 
     <StoryboardModal
       isOpen={storyboardOpen}
+      onShowBlocks={chooseStep}
       onClose={() => setStoryboardOpen(false)}
       project={project}
       onApply={nextProject => applyPlaygroundEdit(projectRef.current, nextProject, '已同步分镜章节到时间轴智能标记')}

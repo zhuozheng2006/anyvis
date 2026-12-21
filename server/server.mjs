@@ -8,7 +8,7 @@ import { mkdir, writeFile, stat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AUTHORING_PROTOCOL } from '../src/studio/core/protocol.ts';
+import { AUTHORING_PROTOCOL, MAX_RENDER_REVISION_LENGTH } from '../src/studio/core/protocol.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKER = path.join(ROOT, 'server', 'worker.py');
@@ -133,14 +133,29 @@ export async function createAnyVisServer(options = {}) {
   let actualPort = requestedPort;
   const jobs = new Map(); const pending = []; const aiControllers = new Set();
   let running = null; let stopped = false;
-  let health = { available: false, checking: true, message: '正在检查 Manim 运行环境…', capabilities: {} };
+  const instanceId = randomUUID();
+  let health;
+  let healthPromise;
   const healthController = new AbortController();
-  const healthPromise = (options.health ? Promise.resolve(options.health) : discoverPython({ pythonPath: options.pythonPath, runtimeRoot: options.runtimeRoot, workerPath, signal: healthController.signal })).then(result => { health = { ...result, checking: false }; return health; });
+  function recheckHealth() {
+    if (stopped || health?.checking) return healthPromise;
+    health = { available: false, checking: true, message: '正在检查 Manim 运行环境…', capabilities: {} };
+    const probe = !healthPromise && options.health ? Promise.resolve(options.health) : discoverPython({
+      pythonPath: options.pythonPath, runtimeRoot: options.runtimeRoot, workerPath, signal: healthController.signal,
+    });
+    healthPromise = probe.catch(error => ({ available: false, error: error.message, capabilities: {} }))
+      .then(result => {
+        health = { ...result, checking: false };
+        return health;
+      });
+    return healthPromise;
+  }
+  recheckHealth();
   const assets = createAssetStore(path.join(cacheRoot, 'assets'), async (filename, kind) => {
-    await healthPromise;
-    if (!health.available) throw Object.assign(new Error('请先连接可用的 Manim 环境，再上传素材。'), { status: 503 });
+    const runtime = await healthPromise;
+    if (!runtime.available || stopped) throw Object.assign(new Error('请先连接可用的 Manim 环境，再上传素材。'), { status: 503 });
     try {
-      const { stdout } = await promisify(execFile)(health.python, [workerPath, '--probe-asset', filename, kind], { env: workerEnvironment(health.python), timeout: 20_000, maxBuffer: 256 * 1024, windowsHide: true });
+      const { stdout } = await promisify(execFile)(runtime.python, [workerPath, '--probe-asset', filename, kind], { env: workerEnvironment(runtime.python), timeout: 20_000, maxBuffer: 256 * 1024, windowsHide: true });
       const line = stdout.split(/\r?\n/).findLast(l => l.startsWith(EVENT_PREFIX));
       const result = line && JSON.parse(line.slice(EVENT_PREFIX.length));
       if (result?.event !== 'asset') throw Error('无法识别素材。');
@@ -236,7 +251,7 @@ export async function createAnyVisServer(options = {}) {
     }
     if (!job) return;
     running = job; job.status = 'running'; job.message = '正在启动 Manim…'; job.progress = 0.01;
-    const child = spawn(health.python, [workerPath, job.directory], { cwd: job.directory, env: workerEnvironment(health.python), detached: process.platform !== 'win32', windowsHide: true });
+    const child = spawn(job.python, [workerPath, job.directory], { cwd: job.directory, env: workerEnvironment(job.python), detached: process.platform !== 'win32', windowsHide: true });
     job.child = child;
     let buffer = ''; let logs = ''; let finalized = false;
     const timeoutMs = job.quality === 'final' ? 600_000 : 120_000;
@@ -286,8 +301,13 @@ export async function createAnyVisServer(options = {}) {
   }
 
   async function submit(body) {
-    await healthPromise;
-    if (!health.available) throw Object.assign(new Error(health.error || 'Manim 尚不可用。'), { status: 503 });
+    const revision = body.revision ?? '';
+    if (typeof revision !== 'string' || revision.length > MAX_RENDER_REVISION_LENGTH) {
+      throw Object.assign(new Error('渲染版本号无效，请刷新编辑器后重试。'), { status: 400 });
+    }
+    // A queued job must use the interpreter against which it was validated.
+    const runtime = await healthPromise;
+    if (!runtime.available || stopped) throw Object.assign(new Error(runtime.error || 'Manim 尚不可用。'), { status: 503 });
     const { validateProject } = await import('../src/studio/core/project.ts');
     const { compileProject } = await import('../src/studio/core/compiler.ts');
     const project = validateProject(body.project);
@@ -306,15 +326,15 @@ export async function createAnyVisServer(options = {}) {
     if (errors.length) throw Object.assign(new Error(errors.map(d => d.message).join('\n')), { status: 422, blockId: errors[0].blockId, diagnostics: errors });
     if (compiled.requiresTrust && body.trustCode !== true) throw Object.assign(new Error('这个项目含有 Python 扩展或需要本机权限的 API 调用。请先阅读代码，再明确启用。'), { status: 403, requiresTrust: true });
     const quality = body.quality === 'final' ? 'final' : 'preview';
-    const revision = String(body.revision ?? '').slice(0, 128);
     const scene = project.scene;
     const scale = quality === 'preview' ? Math.min(1, 960 / scene.width, 540 / scene.height) : 1;
     const width = Math.max(2, Math.round(scene.width * scale / 2) * 2);
     const height = Math.max(2, Math.round(scene.height * scale / 2) * 2);
-    const digest = createHash('sha256').update(JSON.stringify({ code: compiled.code, width, height, fps: scene.fps, background: scene.background, renderer: scene.renderer || 'cairo', version: health.version })).digest('hex');
+    const digest = createHash('sha256').update(JSON.stringify({ code: compiled.code, width, height, fps: scene.fps, background: scene.background, renderer: scene.renderer || 'cairo', version: runtime.version, python: runtime.python })).digest('hex');
     const cached = [...jobs.values()].find(job => job.status === 'done' && job.digest === digest);
     if (cached && existsSync(path.join(cached.directory, `video.${cached.format}`))) {
-      cached.revision = revision; cached.cached = true; cached.quality = quality; return cached;
+      // An earlier requester may still be polling this job.
+      return { ...cached, revision, cached: true, quality };
     }
     for (const job of jobs.values()) {
       if (quality === 'preview' && job.quality === 'preview' && job.projectId === project.id && ['queued', 'running'].includes(job.status)) cancel(job, '新的修改已替代此预览');
@@ -331,6 +351,7 @@ export async function createAnyVisServer(options = {}) {
       throw error;
     }
     const job = { id, directory, digest, assetBytes: staged.reduce((sum, asset) => sum + asset.bytes, 0), projectId: project.id, status: 'queued', progress: 0, message: running ? '等待前一个任务完成…' : '准备渲染…', revision, quality, createdAt: Date.now(), code: compiled.code, sourceMap: compiled.sourceMap, duration: compiled.duration, width, height, fps: scene.fps };
+    job.python = runtime.python;
     jobs.set(id, job); pending.push(job); schedule(); return job;
   }
 
@@ -345,7 +366,10 @@ export async function createAnyVisServer(options = {}) {
         if (!['GET', 'HEAD', 'POST', 'DELETE'].includes(req.method)) return json(res, 405, { error: '不支持的请求方式。' });
         if (['POST', 'DELETE'].includes(req.method) && !authorized(req)) return json(res, 403, { error: '会话已过期，请刷新页面。' });
         if (pathname === '/api/session' && req.method === 'GET') return json(res, 200, { token });
-        if (pathname === '/api/health' && req.method === 'GET') return json(res, 200, { ...health, authoringProtocol: AUTHORING_PROTOCOL });
+        if (pathname === '/api/health' && ['GET', 'POST'].includes(req.method)) {
+          const result = req.method === 'POST' ? await recheckHealth() : health;
+          return json(res, 200, { ...result, instanceId, authoringProtocol: AUTHORING_PROTOCOL });
+        }
         if (pathname === '/api/assets' && req.method === 'POST') return json(res, 201, await assets.import(await readAssetBody(req), url.searchParams.get('name') || ''));
         const assetMatch = /^\/api\/assets\/([a-f0-9]{64})(\/file)?$/.exec(pathname);
         if (assetMatch && ['GET', 'HEAD'].includes(req.method)) {
@@ -425,7 +449,7 @@ export async function createAnyVisServer(options = {}) {
       await new Promise(resolve => server.close(resolve));
     }
   }
-  return { server, port: actualPort, close, healthPromise, cacheRoot };
+  return { server, port: actualPort, close, get healthPromise() { return healthPromise; }, get health() { return health; }, recheckHealth, cacheRoot };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

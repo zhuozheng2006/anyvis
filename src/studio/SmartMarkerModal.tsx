@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Sparkles, X, Check, Mic, Music, Film, Clock } from 'lucide-react';
 import type { Project, TimelineMarker } from './core/types';
 import { generateSmartMarkers, type SmartMarkerMode } from './smart-marker';
-import { timecode } from './Timeline';
+import { markerTimecode } from './timeline-time';
 import { useDialogEscape } from './modal-hooks';
 import './smart-marker-modal.css';
 
@@ -247,7 +247,7 @@ export const SmartMarkerModal: React.FC<SmartMarkerModalProps> = ({
               {previewMarkers.slice(0, 16).map((m, i) => (
                 <div key={i} className="smm-preview-pill">
                   <span className="smm-preview-dot" style={{ background: m.color || color }} />
-                  <span className="smm-preview-time">{timecode(m.time, project.scene.fps).slice(3)}</span>
+                  <span className="smm-preview-time">{markerTimecode(m.time, project.scene.fps)}</span>
                   <span className="smm-preview-txt">{m.label}</span>
                 </div>
               ))}

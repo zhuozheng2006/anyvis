@@ -4,10 +4,12 @@ import { ChevronDown, Maximize, Minus, Plus, Search, Undo2, Redo2, X } from 'luc
 import { createAction, getBlockDefinition } from '../core/catalog';
 import type { FieldValue, Project } from '../core/types';
 import {
-  actionSignature, actionsToWorkspace, applyWorkspaceRename, createToolbox, detachedBlockCount,
+  actionSignature, actionsToWorkspace, applyWorkspaceRename, createToolbox, hasRecoveryLayout,
   loadProjectWorkspace, registerStudioBlocks, releaseReferenceNames, saveWorkspace,
   setReferenceNames, setRenameErrorHandler, setObjectPresentation, setWorkspaceAssets, START_TYPE, workspaceToActions,
 } from './model';
+import { draftSignature } from './workspace-state';
+import { revealBlock } from './reveal-block';
 import './studio-blocks.css';
 import { ApiBrowser } from './ApiBrowser';
 import { guardWorkspacePopups } from './modal-popups';
@@ -96,18 +98,20 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
   const host = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const workspace = useRef<Blockly.WorkspaceSvg | null>(null);
-  const latest = useRef({ project, onChange, onSelect, onWorkspaceError });
+  const latest = useRef({ project, onChange, onSelect, onWorkspaceError, selectedBlockId });
   const lastActions = useRef('');
   const lastState = useRef('');
+  const lastWorkspace = useRef(project.workspace);
+  const refreshStats = useRef<() => void>(() => {});
   const updateTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const revealRequest = useRef(0);
   const [apiOpen, setApiOpen] = useState(false);
   const addApiBlock = useRef<(type:string)=>void>(()=>{});
   const [query, setQuery] = useState('');
-  const [stats, setStats] = useState({ connected: 0, detached: 0 });
+  const [stats, setStats] = useState({ connected: 0, detached: 0, recovery: false });
   const [error, setError] = useState<string | null>(null);
   const [scale, setScale] = useState(90);
-  latest.current = { project, onChange, onSelect, onWorkspaceError };
+  latest.current = { project, onChange, onSelect, onWorkspaceError, selectedBlockId };
 
   const zoom = (direction: number) => {
     workspace.current?.zoomCenter(direction);
@@ -117,28 +121,14 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
     workspace.current?.zoomToFit();
     if (workspace.current) setScale(Math.round(workspace.current.scale * 100));
   };
-  const reveal = async (id: string, details = false) => {
+  const reveal = (id: string, details = false) => {
     const ws = workspace.current;
     if (!ws) return;
     const request = ++revealRequest.current;
-    let block = ws?.getBlockById(id);
-    let expanded = false;
-    // Navigating the outline must reveal children of folded containers,
-    // without adding presentation changes to the user's edit undo history.
-    const recordUndo = Blockly.Events.getRecordUndo();
-    Blockly.Events.setRecordUndo(false);
-    try {
-      while (block) { if (block.isCollapsed()) { block.setCollapsed(false); expanded = true; } block = block.getSurroundParent(); }
-    } finally { Blockly.Events.setRecordUndo(recordUndo); }
-    // Restored collapsed workspaces can contain children that have never had
-    // their SVG paths measured. Render the revealed tree before centering it.
-    if (expanded) ws.render();
-    if (details) {
-      const target = ws.getBlockById(id);
-      if (target?.getField('__details')) target.setFieldValue('expanded', '__details');
-    }
-    await Blockly.renderManagement.finishQueuedRenders();
-    if (workspace.current === ws && request === revealRequest.current && ws.getBlockById(id)) ws.centerOnBlock(id, true);
+    void revealBlock(ws, id, details, () =>
+      workspace.current === ws && request === revealRequest.current && !ws.isDragging()
+      && (latest.current.selectedBlockId === selectedBlockId || latest.current.selectedBlockId === id)
+      && Boolean(host.current?.getClientRects().length));
   };
 
   const addBlock = (type:string, fields?:Record<string,FieldValue>) => {
@@ -168,7 +158,7 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
       const ws = workspace.current;
       if (!ws) return latest.current.project;
       if (actionSignature(latest.current.project.actions) !== lastActions.current) return latest.current.project;
-      const actions = workspaceToActions(ws);
+      const actions = workspaceToActions(ws, latest.current.project.actions);
       return { ...latest.current.project, actions, workspace: saveWorkspace(ws, actions) };
     },
     undo: () => onUndo ? onUndo() : workspace.current?.undo(false),
@@ -223,12 +213,14 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
           detachedStatus.set(block, outside);
         }
       }
-      setStats({ connected: Math.max(0, blocks.length - detached - 1), detached });
+      setStats({ connected: Math.max(0, blocks.length - detached - 1), detached, recovery: hasRecoveryLayout(ws) });
       setScale(Math.round(ws.scale * 100));
     };
+    refreshStats.current = updateStats;
     try {
       loadProjectWorkspace(latest.current.project, ws);
       lastActions.current = actionSignature(latest.current.project.actions);
+      lastWorkspace.current = latest.current.project.workspace;
       lastState.current = JSON.stringify(Blockly.serialization.workspaces.save(ws));
       updateStats();
     } catch (cause) { publishError(cause instanceof Error ? cause.message : '无法读取积木，请检查项目文件。'); }
@@ -239,7 +231,7 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
       if (actionSignature(latest.current.project.actions) !== lastActions.current) return;
       if (ws.isDragging()) { updateTimer.current = setTimeout(publish, 100); return; }
       try {
-        const actions = workspaceToActions(ws);
+        const actions = workspaceToActions(ws, latest.current.project.actions);
         if (referencesDirty) { setReferenceNames(ws, actions); referencesDirty = false; }
         if (connectionsDirty) { updateStats(); connectionsDirty = false; }
         publishError(null);
@@ -248,7 +240,8 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
         if (serialized === lastState.current) return;
         lastState.current = serialized;
         lastActions.current = actionSignature(actions);
-        latest.current.onChange({ ...latest.current.project, actions, workspace: saveWorkspace(ws, actions, state) });
+        lastWorkspace.current = saveWorkspace(ws, actions, state);
+        latest.current.onChange({ ...latest.current.project, actions, workspace: lastWorkspace.current });
       } catch (cause) { publishError(cause instanceof Error ? cause.message : '积木连接存在问题。'); }
     };
     const listener = (event: Blockly.Events.Abstract) => {
@@ -298,14 +291,18 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
     if (!ws) return;
     setWorkspaceAssets(ws, project.assets || []);
     const signature = actionSignature(project.actions);
-    if (signature === lastActions.current) return;
+    if (signature === lastActions.current && (project.workspace === lastWorkspace.current
+        || draftSignature(project.workspace) === draftSignature(lastWorkspace.current))) {
+      lastWorkspace.current = project.workspace;
+      return;
+    }
     if (updateTimer.current) clearTimeout(updateTimer.current);
     try {
       loadProjectWorkspace(project, ws);
       lastActions.current = signature;
+      lastWorkspace.current = project.workspace;
       lastState.current = JSON.stringify(Blockly.serialization.workspaces.save(ws));
-      const detached = detachedBlockCount(ws);
-      setStats({ connected: Math.max(0, ws.getAllBlocks(false).length - detached - 1), detached });
+      refreshStats.current();
       setError(null); onWorkspaceError?.(null);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '无法更新积木。';
@@ -341,7 +338,8 @@ export const StudioBlocks = forwardRef<StudioBlocksHandle, StudioBlocksProps>(fu
     {apiOpen && <ApiBrowser mode={animationOnly ? 'actions' : 'all'} onAdd={type=>addApiBlock.current(type)} onClose={()=>setApiOpen(false)}/>}
     <div className="av-block-canvas" ref={host} />
     <div className="av-block-footer">
-      <span className={error || stats.detached ? 'av-block-status is-warning' : 'av-block-status'}>
+      <span className={error || stats.detached || stats.recovery ? 'av-block-status is-warning' : 'av-block-status'}>
+        {stats.recovery && '布局冲突，原稿已随作品保留 · '}
         {error || (stats.detached ? `${stats.detached} 块未连接，不进入动画` : `${stats.connected} 块积木 · 顺序播放`)}
       </span>
       <div className="av-block-zoom">

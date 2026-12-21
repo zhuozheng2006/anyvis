@@ -12,8 +12,8 @@ import { ApiValueField } from './api-value-field';
 import { ObjectListField } from './object-list-field';
 import { managedDefinition } from '../authoring';
 
-export const START_TYPE = 'anyvis2_start';
-const PREFIX = 'anyvis2_';
+import { actionSignature, actionsToWorkspace, blockType, isStudioWorkspace, PREFIX, START_TYPE, workspaceMatches, type StudioWorkspaceState } from './workspace-state';
+export { actionSignature, actionsToWorkspace, blockType, START_TYPE, type StudioWorkspaceState } from './workspace-state';
 interface ReferenceObject { name: string; kind: string; blockId: string; connected: boolean; enabled: boolean }
 const referenceObjects = new WeakMap<Blockly.Workspace, Map<string, ReferenceObject>>();
 const emptyReferences = new Map<string, ReferenceObject>();
@@ -21,24 +21,16 @@ const referenceMenus = new WeakMap<Blockly.FieldDropdown, { objects: Map<string,
 const renameFeedback = new WeakMap<Blockly.Workspace, (error: string | null) => void>();
 let registered = false;
 
-type BlockState = Blockly.serialization.blocks.State;
 type ContainerBlock = Blockly.Block & { anyvisBranchCount?: number; anyvisDetails?: boolean };
-export type StudioWorkspaceState = { version: 1; actionSignature: string; blockly: object };
 
 const workspaceAssets = new WeakMap<Blockly.Workspace, MediaAsset[]>();
+const recoveryLayouts = new WeakMap<Blockly.Workspace, object>();
+export function hasRecoveryLayout(workspace: Blockly.Workspace): boolean { return recoveryLayouts.has(workspace); }
 const objectPresentation = new WeakSet<Blockly.Workspace>();
 export function setWorkspaceAssets(workspace: Blockly.Workspace, assets: MediaAsset[]): void { workspaceAssets.set(workspace, assets); }
 export function setObjectPresentation(workspace: Blockly.Workspace, enabled: boolean): void {
   if (enabled) objectPresentation.add(workspace); else objectPresentation.delete(workspace);
 }
-export function actionSignature(actions: Action[]): string {
-  return JSON.stringify(actions);
-}
-
-export function blockType(type: string): string {
-  return PREFIX + type;
-}
-
 function walkActions(actions: Action[], visit: (action: Action) => void) {
   for (const action of actions) {
     visit(action);
@@ -387,67 +379,35 @@ export function registerStudioBlocks(): void {
   }
 }
 
-function sequenceState(actions: Action[]): BlockState | undefined {
-  let next: BlockState | undefined;
-  for (let index = actions.length - 1; index >= 0; index--) {
-    const action = actions[index];
-    const definition = getBlockDefinition(action.type);
-    if (!definition) throw new Error(`暂不支持积木“${action.type}”，请先更新应用。`);
-    const fields: Record<string, FieldValue> = {};
-    for (const field of definition.fields) fields[field.name] = action.fields[field.name] ?? field.default;
-    const state: BlockState = { type: blockType(action.type), id: action.id, fields };
-    if (action.type === 'sequence' && String(fields.label || '').trim()) state.collapsed = true;
-    if (definition.container) {
-      state.inputs = {};
-      if (action.branches?.length) {
-        state.extraState = { branchCount: action.branches.length };
-        action.branches.forEach((branch, index) => {
-          const child = sequenceState(branch);
-          if (child) state.inputs![`BRANCH_${index}`] = { block: child };
-        });
-      } else {
-        const child = sequenceState(action.children ?? []);
-        if (child) state.inputs.BODY = { block: child };
-      }
-    }
-    if (next) state.next = { block: next };
-    next = state;
-  }
-  return next;
-}
-
-export function actionsToWorkspace(actions: Action[]): object {
-  const first = sequenceState(actions);
-  return { blocks: { languageVersion: 0, blocks: [{
-    type: START_TYPE, id: 'anyvis-scene-start', x: 44, y: 42,
-    ...(first ? { next: { block: first } } : {}),
-  }] } };
-}
-
 export function loadProjectWorkspace(project: Project, workspace: Blockly.Workspace): void {
   workspaceAssets.set(workspace, project.assets || []);
   registerStudioBlocks();
-  const saved = project.workspace as Partial<StudioWorkspaceState> | undefined;
-  const usable = saved?.version === 1 && saved.actionSignature === actionSignature(project.actions) && saved.blockly;
-  const state = usable ? saved.blockly! : actionsToWorkspace(project.actions);
+  const saved = isStudioWorkspace(project.workspace) ? project.workspace : undefined;
+  const signature = actionSignature(project.actions);
+  if (saved?.recovery) recoveryLayouts.set(workspace, saved.recovery);
+  else recoveryLayouts.delete(workspace);
   const recordUndo = Blockly.Events.getRecordUndo();
   const eventGroup = Blockly.Events.getGroup();
   Blockly.Events.disable();
   try {
-    workspace.clear();
-    setReferenceNames(workspace, project.actions);
-    try {
-      Blockly.serialization.workspaces.load(state, workspace);
-      const loadedActions = workspaceToActions(workspace);
-      if (usable && actionSignature(loadedActions) !== actionSignature(project.actions)) {
-        throw new Error('编辑布局与作品步骤不一致，已从作品步骤重建。');
-      }
-    } catch (error) {
-      if (!usable) throw error;
+    const load = (state: object) => {
       workspace.clear();
       setReferenceNames(workspace, project.actions);
-      Blockly.serialization.workspaces.load(actionsToWorkspace(project.actions), workspace);
+      Blockly.serialization.workspaces.load(state, workspace);
+      if (actionSignature(workspaceToActions(workspace)) !== signature) throw new Error('积木布局与作品步骤不一致。');
+    };
+    // A matching signature is metadata, not proof of agreement. On conflict
+    // retain the original, then retry with only its presentation and drafts.
+    let loaded = false;
+    if (saved && workspaceMatches(saved, project.actions)) {
+      try { load(saved.blockly); loaded = true; }
+      catch { recoveryLayouts.set(workspace, saved.blockly); }
     }
+    if (!loaded && saved) {
+      try { load(actionsToWorkspace(project.actions, saved.blockly)); loaded = true; }
+      catch { recoveryLayouts.set(workspace, saved.blockly); }
+    }
+    if (!loaded) load(actionsToWorkspace(project.actions));
     setReferenceNames(workspace, project.actions);
     workspace.clearUndo();
   } finally {
@@ -459,7 +419,7 @@ export function loadProjectWorkspace(project: Project, workspace: Blockly.Worksp
   }
 }
 
-export function workspaceToActions(workspace: Blockly.Workspace): Action[] {
+export function workspaceToActions(workspace: Blockly.Workspace, previous?: Action[]): Action[] {
   const starts = workspace.getTopBlocks(false).filter((block) => block.type === START_TYPE);
   if (starts.length !== 1) throw new Error('场景需要保留一个“当动画开始”积木。');
   const seen = new Set<string>();
@@ -494,11 +454,15 @@ export function workspaceToActions(workspace: Blockly.Workspace): Action[] {
     }
     return actions;
   };
-  return read(starts[0].getNextBlock());
+  const actions = read(starts[0].getNextBlock());
+  // Loading a v2 parallel block may add empty children or remove empty
+  // branches. Preserve the original render revision for layout-only changes.
+  return previous && actionSignature(actions) === actionSignature(previous) ? previous : actions;
 }
 
 export function saveWorkspace(workspace: Blockly.Workspace, actions: Action[], state?: object): StudioWorkspaceState {
-  return { version: 1, actionSignature: actionSignature(actions), blockly: state ?? Blockly.serialization.workspaces.save(workspace) };
+  const recovery = recoveryLayouts.get(workspace);
+  return { version: 1, actionSignature: actionSignature(actions), blockly: state ?? Blockly.serialization.workspaces.save(workspace), ...(recovery ? { recovery } : {}) };
 }
 
 export function detachedBlockCount(workspace: Blockly.Workspace): number {

@@ -2,7 +2,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAction } from './core/catalog';
 import { createEmptyProject } from './core/project';
 import { updateProjectChapters } from './storyboard';
-import { readCurrent, readProjects, saveLatestProject, saveProject, readDefaultMusic, saveDefaultMusic, withDefaultMusic } from './storage';
+import { canReuseLocalProject, projectFileBytes, readCurrent, readProjects, saveLatestProject, saveProject, readDefaultMusic, saveDefaultMusic, withDefaultMusic } from './storage';
+import { actionSignature, actionsToWorkspace } from './blocks/workspace-state';
+
+it('refuses unimportable JSON by UTF-8 byte length and keeps small projects readable', () => {
+  const project = createEmptyProject();
+  expect(new TextDecoder().decode(projectFileBytes(project))).toBe(JSON.stringify(project, null, 2));
+  expect(() => projectFileBytes({ ...project, workspace: { text: '字'.repeat(3 * 1024 * 1024) } })).toThrow('8 MB');
+});
+
+it('reuses a generated layout but asks before opening a file without the local drafts or recovery data', () => {
+  const incoming = { ...createEmptyProject(), actions: [createAction('circle')] };
+  const workspace = { version: 1, actionSignature: actionSignature(incoming.actions), blockly: actionsToWorkspace(incoming.actions) };
+  expect(canReuseLocalProject({ ...incoming, workspace }, incoming)).toBe(true);
+  expect(canReuseLocalProject({ ...incoming, workspace: { ...workspace, recovery: {} } }, incoming)).toBe(false);
+  const draft = { type: 'anyvis2_wait', id: 'unfinished', fields: { duration: 2 } };
+  const blockly = { blocks: { blocks: [draft] } };
+  expect(canReuseLocalProject({ ...incoming, workspace: { ...workspace, blockly } }, incoming)).toBe(false);
+});
 
 const CURRENT = 'anyvis.studio.v2.current';
 const LIBRARY = 'anyvis.studio.v2.projects';

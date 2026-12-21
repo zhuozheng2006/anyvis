@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import StudioApp from './StudioApp';
 import { createEmptyProject } from './core/project';
 import type { Project } from './core/types';
-import { readCurrent, saveProject } from './storage';
+import { readCurrent, readProjects, saveProject } from './storage';
+import { createAction } from './core/catalog';
 
 const { bundleImport } = vi.hoisted(() => ({ bundleImport: vi.fn() }));
 vi.mock('./blocks/StudioBlocks', () => ({ StudioBlocks: () => <div /> }));
@@ -55,6 +56,91 @@ describe('project import request ownership', () => {
     const create = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('新建作品'))!;
     await act(async () => create.click());
   }
+
+  const click = async (name: string) => {
+    const control = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === name || b.getAttribute('aria-label') === name);
+    expect(control, name).toBeTruthy();
+    await act(async () => control!.click());
+  };
+  it.each(['json', 'zip'])('keeps the local project and opens a distinct %s copy with working references', async kind => {
+    const active = readCurrent()!;
+    const backup = { ...active, name: '原来下载的作品', actions: [createAction('circle')], workspace: { draft: '保留' } };
+    await click('我的作品');
+    if (kind === 'zip') {
+      bundleImport.mockResolvedValueOnce(backup);
+      await choose(new File(['zip'], 'old.anyvis.zip'));
+    } else await choose(jsonFile('old', async () => JSON.stringify(backup)));
+    expect(title()).toBe(active.name);
+    expect(container.textContent).toContain(backup.name);
+    await click('打开为副本');
+    const imported = readCurrent()!;
+    expect(imported.id).not.toBe(active.id);
+    expect(imported.name).toContain('副本');
+    expect(imported.actions).toEqual(backup.actions);
+    expect(imported.workspace).toEqual(backup.workspace);
+    expect(readProjects().map(p => p.project)).toEqual([imported,active]);
+  });
+
+  it('protects a noncurrent project even if only markers or workspace differ', async () => {
+    const active = readCurrent()!;
+    const other = named('另一个作品');
+    saveProject(other); saveProject(active);
+    for (const change of [{workspace:{notes:'草稿'}}, {scene:{...other.scene, markers:[{id:'a', time:0, label:'开头'}]}}]) {
+      await click('我的作品');
+      await choose(jsonFile('other', async () => JSON.stringify({...other,...change})));
+      await click('取消');
+      expect(title()).toBe(active.name);
+      expect(readProjects().map(p => p.project)).toEqual([active,other]);
+    }
+  });
+
+  it('makes a draft-only difference visible before copying', async () => {
+    const active = readCurrent()!;
+    const workspace = { version: 1, actionSignature: '[]', blockly: {
+      blocks: { blocks: [{ type: 'anyvis2_wait', id: 'detached', fields: { duration: 1 } }] },
+    } };
+    await click('我的作品');
+    await choose(jsonFile('draft', async () => JSON.stringify({ ...active, workspace })));
+    const details = [...container.querySelectorAll('.import-comparison small')].map(el => el.textContent);
+    expect(details).toEqual([expect.stringContaining('0 块草稿'), expect.stringContaining('1 块草稿')]);
+  });
+
+  it.each(['close', 'backdrop', 'escape'])('cancels a slow file read when the library is dismissed via %s', async method => {
+    const pending = deferred<string>();
+    await click('我的作品');
+    await choose(jsonFile('old', () => pending.promise));
+    if (method === 'close') await click('关闭对话框');
+    else await act(async () => {
+      if (method === 'backdrop') container.querySelector('.modal-backdrop')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      else container.querySelector('.project-library-actions button')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => pending.resolve(JSON.stringify(named('过时'))));
+    expect(title()).toBe('开始编辑的作品');
+  });
+
+  it('continues the same active project if all saved content is identical', async () => {
+    const active=readCurrent()!;
+    await click('我的作品');
+    await choose(jsonFile('same', async () => JSON.stringify(active)));
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(readProjects().map(p=>p.project)).toEqual([active]);
+  });
+
+  it('does not switch or leave a duplicate behind if only the copy exceeds quota', async () => {
+    const active=readCurrent()!;
+    await click('我的作品');
+    await choose(jsonFile('old',async () => JSON.stringify({...active,name:'old'})));
+    const write=Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype,'setItem').mockImplementation(function(this:Storage,key,value) {
+      if (key.endsWith('.current') && JSON.parse(value).id !== active.id) throw new DOMException('Full','QuotaExceededError');
+      write.call(this,key,value);
+    });
+    await click('打开为副本');
+    expect(title()).toBe(active.name);
+    expect(readProjects().map(p=>p.project)).toEqual([active]);
+    expect(container.textContent).toContain('暂未切换');
+  });
 
   it.each(['json', 'zip'])('does not let a slow %s import replace a more recently opened file', async kind => {
     const first = deferred<Project>();

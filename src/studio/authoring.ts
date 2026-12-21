@@ -1,3 +1,4 @@
+import { preserveWorkspace } from './blocks/workspace-state';
 import { createAction, getBlockDefinition } from './core/catalog';
 import { getApiEntry } from './core/api-registry';
 import { validateProject } from './core/project';
@@ -76,7 +77,8 @@ export function updateAction(project: Project, id: string, fields: Record<string
   let next = project;
   if (typeof fields.name === 'string') next = renameProjectObject(project, id, fields.name);
   const changes = { ...fields }; delete changes.name;
-  return { ...next, workspace: undefined, actions: mapActions(next.actions, a => a.id === id ? { ...a, fields: { ...a.fields, ...changes } } : a) };
+  if (!Object.keys(changes).length) return next;
+  return preserveWorkspace(next, { ...next, workspace: undefined, actions: mapActions(next.actions, a => a.id === id ? { ...a, fields: { ...a.fields, ...changes } } : a) });
 }
 function collectObjectNames(actions: Action[]): Set<string> {
   return new Set(
@@ -111,7 +113,7 @@ export function appendAction(project: Project, type: string, fields: Record<stri
     const names = collectObjectNames(project.actions);
     action.fields.name = resolveUniqueObjectName(names, type, String(action.fields.name));
   }
-  return { project: validateProject({ ...project, workspace: undefined, actions: [...project.actions, action] }), action };
+  return { project: preserveWorkspace(project, validateProject({ ...project, workspace: undefined, actions: [...project.actions, action] })), action };
 }
 export function objectDependents(project: Project, id: string): string[] {
   const source = flattenActions(project.actions).find(a => a.id === id);
@@ -140,7 +142,7 @@ export function removeActions(project: Project, ids: string[]): Project {
   if (dependents.size) throw Error(`此片段中的对象仍被 ${dependents.size} 个动作使用，请先修改或移除这些动作。`);
 
   const remove = (actions: Action[]): Action[] => actions.filter(a => !removedIds.has(a.id)).map(a => ({ ...a, ...(a.children ? { children: remove(a.children) } : {}), ...(a.branches ? { branches: a.branches.map(remove) } : {}) }));
-  return { ...project, workspace: undefined, actions: remove(project.actions) };
+  return preserveWorkspace(project, { ...project, workspace: undefined, actions: remove(project.actions) });
 }
 /** Ripple editing changes order, not arbitrary absolute scheduling. */
 export function reorderAction(project: Project, id: string, beforeId: string | null): Project {
@@ -151,7 +153,7 @@ export function reorderAction(project: Project, id: string, beforeId: string | n
   const index = beforeId === null ? remaining.length : remaining.findIndex(a => a.id === beforeId);
   if (index < 0) throw Error('目标片段不存在。');
   remaining.splice(index, 0, source);
-  return { ...project, workspace: undefined, actions: remaining };
+  return preserveWorkspace(project, { ...project, workspace: undefined, actions: remaining });
 }
 export function parallelWithNext(project: Project, id: string): Project {
   const index = project.actions.findIndex(a => a.id === id);
@@ -160,7 +162,7 @@ export function parallelWithNext(project: Project, id: string): Project {
   if (pair.some(a => getBlockDefinition(a.type)?.container || !actionDuration(a) || ['code', 'camera', 'wait'].includes(a.type))) throw Error('请选择两个可并行的动画片段。');
   if (actionTrack(pair[0]) === actionTrack(pair[1])) throw Error('同一对象的两个动画不能同时执行。');
   const group = createAction('parallel'); group.children = pair;
-  return { ...project, workspace: undefined, actions: [...project.actions.slice(0, index), group, ...project.actions.slice(index + 2)] };
+  return preserveWorkspace(project, { ...project, workspace: undefined, actions: [...project.actions.slice(0, index), group, ...project.actions.slice(index + 2)] });
 }
 export function duplicateAction(project: Project, id: string): { project: Project; action: Action } {
   const usedNames = collectObjectNames(project.actions);
@@ -185,7 +187,7 @@ export function duplicateAction(project: Project, id: string): { project: Projec
     for (const item of items) {
       if (item.id === id) {
         let copy = cloneNode(item);
-        let clonedProject = { ...project, actions: [copy] };
+        let clonedProject: Project = { ...project, workspace: undefined, actions: [copy] };
         // Limit renaming to the copied subtree: outside users of the original
         // object and external references used by the copy must remain untouched.
         for (const rename of renames) clonedProject = renameProjectObject(clonedProject, rename.id, rename.name);
@@ -206,7 +208,7 @@ export function duplicateAction(project: Project, id: string): { project: Projec
   const nextActions = insertAfter(project.actions);
   if (!clonedResult) throw Error('未找到要复制的动作或对象。');
   return {
-    project: validateProject({ ...project, workspace: undefined, actions: nextActions }),
+    project: preserveWorkspace(project, validateProject({ ...project, workspace: undefined, actions: nextActions })),
     action: clonedResult,
   };
 }
@@ -241,5 +243,5 @@ export function scaleActionsDuration(project: Project, ids: string[], factor: nu
   if (updatedCount === 0) {
     throw Error('所选片段没有可缩放的动画时长。');
   }
-  return { ...project, workspace: undefined, actions: nextActions };
+  return preserveWorkspace(project, { ...project, workspace: undefined, actions: nextActions });
 }

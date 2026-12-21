@@ -3,10 +3,65 @@
 .om-asset-shelf {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 9px;
   min-height: 280px;
-  max-height: 480px;
-  overflow: hidden;
+  max-height: min(530px, 62vh);
+  overflow: auto;
+}
+
+.om-asset-capacity {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  color: #475569;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.om-asset-volumes {
+  padding: 10px;
+  border: 1px solid #fcd797;
+  background: #fffbeb;
+  color: #854d0e;
+  font-size: 12px;
+  line-height: 1.6;
+  border-radius: 6px;
+}
+
+.om-asset-volumes > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.om-asset-volumes button,
+.om-asset-remove {
+  flex: none;
+  padding: 5px 8px;
+  background: white;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  color: #334155;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.om-asset-volumes button:disabled,
+.om-asset-remove:disabled {
+  color: #64748b;
+  border-color: transparent;
+  cursor: default;
+}
+
+.om-asset-remove:enabled:hover {
+  color: #b91c1c;
+  background: #fef2f2;
+}
+
+.om-asset-volumes button:enabled:hover {
+  color: #1d4ed8;
+  background: #eff6ff;
 }
 
 .om-asset-toolbar {
@@ -102,7 +157,7 @@
 .om-asset-dropzone {
   border: 2px dashed #cbd5e1;
   border-radius: 8px;
-  padding: 24px 16px;
+  padding: 10px 12px;
   text-align: center;
   background: #f8fafc;
   cursor: pointer;
@@ -116,8 +171,8 @@
 }
 
 .om-asset-dropzone-icon {
-  font-size: 28px;
-  margin-bottom: 6px;
+  font-size: 20px;
+  margin-bottom: 3px;
 }
 
 .om-asset-dropzone-text {
@@ -129,12 +184,13 @@
 
 .om-asset-dropzone-sub {
   font-size: 11px;
-  color: #94a3b8;
+  color: #64748b;
 }
 
 .om-asset-scroll-content {
   overflow-y: auto;
   flex: 1;
+  min-height: 130px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -148,6 +204,7 @@
 }
 
 .om-asset-section-title {
+  margin: 4px 0;
   font-size: 12px;
   font-weight: 600;
   color: #475569;
@@ -222,6 +279,8 @@
   padding: 6px 10px 8px;
   border-top: 1px solid #f1f5f9;
   display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
   justify-content: flex-end;
 }
 
@@ -253,7 +312,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px;
+  flex-wrap: wrap;
   background: #ffffff;
   border: 1px solid #e2e8f0;
   border-radius: 8px;
@@ -277,6 +337,7 @@
 
 .om-asset-audio-controls {
   flex: 1;
+  min-width: 140px;
   display: flex;
   align-items: center;
 }

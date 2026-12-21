@@ -8,6 +8,8 @@ import { createEmptyProject } from './core/project';
 import { createAction } from './core/catalog';
 import { compileProject } from './core/compiler';
 import { audioClips } from './timeline-model';
+import { projectHistory } from './project-history';
+import { actionSignature, actionsToWorkspace } from './blocks/workspace-state';
 import type { MediaAsset, Project } from './core/types';
 
 vi.mock('./api', () => ({ uploadAsset: vi.fn() }));
@@ -18,9 +20,9 @@ const host = document.createElement('div'); document.body.appendChild(host);
 let root = createRoot(host);
 afterEach(async () => { await act(async () => root.unmount()); root = createRoot(host); vi.clearAllMocks(); });
 const callbacks = () => ({ onProjectChange: vi.fn(), onError: vi.fn(), onClose: vi.fn(), onSelectObject: vi.fn() });
-async function chooseFile() {
+async function chooseFile(file = new File(['data'], 'fixture.wav')) {
   const input = host.querySelector('input')!;
-  Object.defineProperty(input, 'files', { configurable: true, value: [new File(['data'], 'fixture.wav')] });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
   await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
 }
 
@@ -121,4 +123,103 @@ it('opens the upload chooser with Enter or Space and prevents duplicate uploads 
   await act(async () => dropzone.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
   expect(click).toHaveBeenCalledTimes(2);
   expect(dropzone.getAttribute('aria-disabled')).toBe('true');
+});
+
+const largeClips = (count: number, size: number) => Array.from({ length: count }, (_, index) =>
+  ({ ...voice, id: String(index + 1).repeat(64), name: `clip${index + 1}.wav`, bytes: size * 1024 ** 2 }));
+
+it.each([[2, 45], [1, 64]])('rejects a new %i + 1 asset set at %i MiB including the container overhead', async (count, size) => {
+  const project = { ...createEmptyProject(), assets: largeClips(count, size) };
+  const props = callbacks();
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  expect(host.querySelector('.om-asset-capacity')?.textContent).toContain('剩余');
+  if (size === 64) expect(host.querySelector('.om-asset-capacity')?.textContent).toContain('剩余 63.99 MiB');
+  const file = new File(['other'], 'another.wav');
+  Object.defineProperty(file, 'size', { value: size * 1024 ** 2 });
+  await chooseFile(file);
+  expect(uploadAsset).not.toHaveBeenCalled();
+  expect(props.onProjectChange).not.toHaveBeenCalled();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('128 MB');
+  expect(project.assets).toHaveLength(count);
+});
+
+it('rechecks the actual uploaded bytes and latest edits before changing anything', async () => {
+  const project = { ...createEmptyProject(), assets: largeClips(1, 45) };
+  const props = callbacks();
+  let resolve!: (value: MediaAsset) => void;
+  vi.mocked(uploadAsset).mockImplementation(() => new Promise(done => { resolve = done; }));
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  await chooseFile();
+  const edited = { ...project, assets: largeClips(2, 45) };
+  await act(async () => root.render(<AssetShelf project={edited} {...props} />));
+  await act(async () => resolve(largeClips(3, 45)[2]));
+  expect(props.onProjectChange).not.toHaveBeenCalled();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('128 MB');
+});
+
+it('merges an identical upload by ID even when a third distinct clip would exceed the budget', async () => {
+  const project = { ...createEmptyProject(), assets: largeClips(2, 45) };
+  const props = callbacks();
+  vi.mocked(uploadAsset).mockResolvedValue({ ...project.assets[1], name: 'renamed.wav' });
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  await chooseFile();
+  expect(props.onProjectChange.mock.calls[0][0].assets).toEqual(project.assets);
+  expect(props.onError).not.toHaveBeenCalled();
+});
+
+it('relinks a lost original in an oversized legacy project without changing its manifest or adding an image', async () => {
+  const file = new File(['data'], 'copy.png');
+  Object.defineProperty(file, 'arrayBuffer', { value: async () => new TextEncoder().encode('data').buffer });
+  const project = { ...createEmptyProject(), assets: [...largeClips(3, 45), image] };
+  const props = callbacks();
+  vi.mocked(uploadAsset).mockResolvedValue({ ...image, name: file.name });
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  vi.stubGlobal('crypto', { subtle: { digest: async () => new Uint8Array(32).fill(0xaa).buffer } });
+  try { await chooseFile(file); }
+  finally { vi.unstubAllGlobals(); }
+  expect(uploadAsset).toHaveBeenCalledOnce();
+  expect(props.onProjectChange).not.toHaveBeenCalled();
+  expect(props.onError).not.toHaveBeenCalled();
+  expect(host.textContent).toContain('已重新关联“图片.png”原件');
+});
+
+it('offers a full split backup for old projects and permits undoable, project-local removal only', async () => {
+  const shared = largeClips(3, 45);
+  const otherProject = { ...createEmptyProject(), assets: shared };
+  const project = { ...createEmptyProject(), assets: shared };
+  const props = callbacks();
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  expect(Array.from(host.querySelectorAll('.om-asset-volumes button'), el => el.textContent))
+    .toEqual(['下载主卷', '下载素材卷 1', '下载素材卷 2']);
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="从作品移除 clip1.wav"]')!.click());
+  const result: Project = props.onProjectChange.mock.calls[0][0];
+  expect(result.assets).toEqual(shared.slice(1));
+  expect(otherProject.assets).toHaveLength(3);
+  const edit = projectHistory({ present: project, past: [], future: [] }, { type: 'edit', value: result });
+  expect(projectHistory(edit, { type: 'undo' }).present.assets).toEqual(shared);
+  await act(async () => root.render(<AssetShelf project={result} {...props} />));
+  expect(host.querySelector('.om-asset-volumes')).toBeNull();
+});
+
+it('protects assets referenced in nested actions, disabled branches and disconnected drafts', async () => {
+  const [active, disabled, detached, unused, recoveryOnly] = largeClips(5, 1);
+  const actions = [{ ...createAction('sequence'), children: [createAction('audio_play', { asset: active.id })] }];
+  const blockly = actionsToWorkspace(actions) as { blocks: { blocks: unknown[] } };
+  blockly.blocks.blocks.push(
+    { type: 'anyvis2_sequence', disabledReasons: ['draft'], inputs: {
+      BODY: { block: { type: 'anyvis2_audio_play', fields: { asset: disabled.id } } },
+    } },
+    { type: 'anyvis2_wait', next: { block: { type: 'anyvis2_audio_play', fields: { asset: detached.id } } } },
+    { type: 'anyvis2_image_asset', fields: { asset: image.id } },
+  );
+  const recovery = { blocks: { blocks: [{ type: 'anyvis2_audio_play', fields: { asset: recoveryOnly.id } }] } };
+  const workspace = { version: 1, actionSignature: actionSignature(actions), blockly, recovery };
+  const project = { ...createEmptyProject(), assets: [active, disabled, detached, unused, image, recoveryOnly], actions, workspace };
+  const props = callbacks();
+  await act(async () => root.render(<AssetShelf project={project} {...props} />));
+  expect(host.querySelectorAll('.om-asset-remove:disabled')).toHaveLength(5);
+  expect(host.querySelectorAll('.om-asset-remove:enabled')).toHaveLength(1);
+  await act(async () => host.querySelector<HTMLButtonElement>('.om-asset-remove:enabled')!.click());
+  expect(props.onProjectChange.mock.calls[0][0].assets).toEqual([active, disabled, detached, image, recoveryOnly]);
+  expect(props.onProjectChange.mock.calls[0][0].workspace).toEqual(workspace);
 });

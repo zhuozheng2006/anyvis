@@ -185,3 +185,114 @@ console.log('ANYVIS_EVENT ' + JSON.stringify({ event: 'health', available: true,
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('a manual environment check is authorized, shared, and refreshes cached health without restarting', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'anyvis-recheck-'));
+  const workerPath = path.join(root, 'health.cjs');
+  const probe = (available, ms) => writeFile(workerPath, `
+    require('node:fs').appendFileSync('probes','x');
+    setTimeout(() => console.log('ANYVIS_EVENT '+JSON.stringify({available:${available}})),${ms});`);
+  await probe(false, 1);
+  const app = await createAnyVisServer({ listen:false, runtimeRoot:root, workerPath, pythonPath:process.execPath, cacheRoot:root });
+  try {
+    assert.equal((await app.healthPromise).available, false);
+    const get = async () => (await request(app, '/api/health')).json();
+    const {token} = (await request(app, '/api/session')).json();
+    const check = () => request(app, '/api/health', {method:'POST', headers:{'x-anyvis-token':token}});
+    assert.equal((await request(app, '/api/health', {method:'POST'})).status, 403);
+    await probe(true, 60);
+    assert.equal((await get()).available, false);
+    const checks = Promise.all([check(), check()]);
+    const checking = await get();
+    const results = await checks;
+    assert.equal(checking.checking, true);
+    for (const result of results) {
+      assert.equal(result.status, 200);
+      assert.equal(result.json().available, true);
+    }
+    assert.equal((await get()).checking, false);
+    assert.equal((await get()).available, true);
+    assert.equal(await readFile(path.join(root,'probes'),'utf8'), 'xx');
+    await probe(false, 30000);
+    const pending = check();
+    await delay(60);
+    const start = Date.now();
+    await app.close();
+    assert.ok(Date.now()-start < 2000);
+    assert.equal((await pending).json().available, false);
+  } finally { await app.close(); await rm(root, {recursive:true,force:true}); }
+});
+
+test('render revisions support full project IDs and cannot mutate another completed job on a cache hit', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'anyvis-revision-'));
+  const workerPath = path.join(root, 'render.cjs');
+  await writeFile(workerPath, `
+    require('node:fs').writeFileSync('video.mp4','test');
+    console.log('ANYVIS_EVENT '+JSON.stringify({event:'done',format:'mp4',filename:'video.mp4',poster:'poster.png'}));`);
+  const app = await createAnyVisServer({listen:false, cacheRoot:root, health:{available:true,python:process.execPath},workerPath});
+  try {
+    const {token}=(await request(app,'/api/session')).json();
+    const project = createEmptyProject();
+    const submit = (revision, quality) => request(app,'/api/render',{method:'POST',headers:{'content-type':'application/json','x-anyvis-token':token},body:JSON.stringify({project,quality,revision})});
+    project.scene.width=640; project.scene.height=360;
+    let first;
+    for (const length of [36,119,120,128]) for (const quality of ['preview','final']) {
+      project.id='a'.repeat(length);
+      const revision=project.id+':12345678';
+      const response=await submit(revision,quality);
+      assert.equal(response.status,202,response.bytes.toString());
+      const submitted=response.json();
+      assert.equal(submitted.revision,revision);
+      if (!first) {
+        first=submitted;
+        for(let i=0;i<150;i++) {
+          const current=(await request(app,'/api/jobs/'+first.id)).json();
+          if(current.status==='done') break;
+          await delay(10);
+        }
+      } else assert.equal(submitted.cached,true);
+    }
+    assert.equal((await request(app,'/api/jobs/'+first.id)).json().revision,first.revision);
+    assert.equal((await submit('x'.repeat(138),'preview')).status,400);
+  } finally { await app.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('a failed recheck leaves running and previously queued renders on their accepted interpreter', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'anyvis-queued-'));
+  const workerPath = path.join(root, 'worker.cjs');
+  const gate = path.join(root, 'release');
+  await writeFile(workerPath, `
+    const fs = require('node:fs');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(gate)})) return;
+      clearInterval(timer);
+      fs.writeFileSync('video.mp4', 'test');
+      console.log('ANYVIS_EVENT '+JSON.stringify({event:'done',format:'mp4',filename:'video.mp4',poster:'poster.png'}));
+    }, 10);`);
+  const app = await createAnyVisServer({
+    listen: false, cacheRoot: root, workerPath, pythonPath: path.join(root, 'no-longer-available'),
+    health: { available: true, python: process.execPath },
+  });
+  try {
+    const { token } = (await request(app, '/api/session')).json();
+    const submit = () => request(app, '/api/render', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-anyvis-token': token },
+      body: JSON.stringify({ project: createEmptyProject(), quality: 'final', revision: 'test' }),
+    });
+    const first = (await submit()).json();
+    const second = (await submit()).json();
+    assert.equal(first.status, 'running');
+    assert.equal(second.status, 'queued');
+    assert.equal((await app.recheckHealth()).available, false);
+    assert.equal((await submit()).status, 503);
+    await writeFile(gate, '');
+    for (const job of [first, second]) {
+      const status = async () => (await request(app, '/api/jobs/' + job.id)).json().status;
+      for (let i = 0; i < 300 && ['running', 'queued'].includes(await status()); i++) await delay(10);
+      assert.equal(await status(), 'done');
+    }
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

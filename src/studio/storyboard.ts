@@ -1,4 +1,5 @@
 import type { Project, TimelineMarker } from './core/types';
+import { expansionError } from './core/project';
 import { timelineClips } from './authoring';
 import { audioClips } from './timeline-model';
 
@@ -24,7 +25,8 @@ export function formatTimestamp(seconds: number): string {
 }
 
 /** Calculates total animation duration across all project actions */
-export function estimateProjectDuration(project: Project): number {
+export function estimateProjectDuration(project: Project): number | null {
+  if (expansionError(project.actions)) return null;
   const clips = timelineClips(project.actions);
   const audio = audioClips(project);
   return Math.max(0, ...clips.map(c => c.start === null ? 0 : c.start + (c.duration ?? 0)),
@@ -34,6 +36,7 @@ export function estimateProjectDuration(project: Project): number {
 /** Builds storyboard chapters from project markers and actions */
 export function buildStoryboard(project: Project): StoryboardChapter[] {
   const totalDuration = estimateProjectDuration(project);
+  if (totalDuration === null) return [];
   const markers = [...(project.scene.markers || [])].filter(m => Number.isFinite(m.time) && m.time >= 0 && m.time < totalDuration).sort((a, b) => a.time - b.time).filter((m, i, all) => !i || m.time !== all[i - 1].time);
 
   if (markers.length === 0) {

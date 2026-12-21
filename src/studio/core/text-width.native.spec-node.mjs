@@ -14,7 +14,12 @@ const execute = promisify(execFile);
 
 test('native Manim measures capped Chinese text while keeping default, short and multiline text intact', { timeout: 30_000 }, async t => {
   const health = await discoverPython();
-  if (!health.available || !health.chineseFont) { t.skip('A Manim environment with Chinese fonts is required.'); return; }
+  if (!health.available || !health.chineseFont) {
+    const reason = health.error || 'A Manim environment with Chinese fonts is required.';
+    if (process.env.ANYVIS_REQUIRE_MANIM === '1') assert.fail(reason);
+    t.skip(reason);
+    return;
+  }
   const temporary = await mkdtemp(path.join(tmpdir(), 'anyvis-text-width-'));
   try {
     const longText = '这是一段用于讲解数学动画的较长中文字幕，需要限制最大宽度以避免超出画面边界';

@@ -14,7 +14,12 @@ const execute = promisify(execFile);
 
 test('native emphasis restores target geometry and style and removes temporary objects for every rhythm', { timeout: 30_000 }, async t => {
   const health = await discoverPython();
-  if (!health.available) { t.skip('A Manim environment is required.'); return; }
+  if (!health.available) {
+    const reason = health.error || 'A Manim environment is required.';
+    if (process.env.ANYVIS_REQUIRE_MANIM === '1') assert.fail(reason);
+    t.skip(reason);
+    return;
+  }
   const temporary = await mkdtemp(path.join(tmpdir(), 'anyvis-emphasis-'));
   try {
     const project = createEmptyProject();

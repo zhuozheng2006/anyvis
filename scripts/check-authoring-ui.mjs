@@ -17,13 +17,14 @@ export async function loadPlaywright() {
   return import(pathToFileURL(modulePath).href);
 }
 
-async function openProject(page, filename) {
+async function openProject(page, filename, asCopy = false) {
   await page.getByRole('button', { name: '我的作品', exact: true }).click();
   const [picker] = await Promise.all([
     page.waitForEvent('filechooser'),
     page.getByRole('button', { name: '打开项目文件' }).click(),
   ]);
   await picker.setFiles(filename);
+  if (asCopy) await page.getByRole('button', { name: '打开为副本' }).click();
   await page.getByRole('dialog', { name: '我的作品' }).waitFor({ state: 'hidden' });
   await page.getByRole('tab', { name: '时间轴' }).click();
 }
@@ -75,7 +76,7 @@ with av.open(sys.argv[1]) as media:
   return JSON.parse(stdout);
 }
 
-export async function runAuthoringUI(page, { directory, fixturePath = shotFixture, mode }) {
+export async function runAuthoringUI(page, { directory, fixturePath = shotFixture, mode, checkSettings }) {
   await mkdir(directory, { recursive: true });
   page.setDefaultTimeout(25_000);
   const title = page.getByRole('textbox', { name: '作品名称' });
@@ -101,6 +102,13 @@ export async function runAuthoringUI(page, { directory, fixturePath = shotFixtur
     await inspector.getByRole('button', { name: '中心 (ORIGIN)' }).click();
     await seekToMarkerTime(page);
     await page.getByRole('button', { name: '添加时间轴标记', exact: true }).click();
+    if (checkSettings) {
+      await page.getByText(/Manim .*已连接/).first().waitFor();
+      await checkSettings();
+      assert.equal(await page.locator('.tl-timecode').textContent(), '00:01:06');
+      assert.equal(await field('横坐标').inputValue(), '0');
+      assert.ok(await page.getByRole('button', { name: '撤销', exact: true }).isEnabled());
+    }
     await downloadFrom(page, page.getByTitle('保存项目文件', { exact: false }), savedFile);
     const edited = JSON.parse(await readFile(savedFile, 'utf8'));
     assert.equal(edited.actions.find(action => action.fields.name === '文12').fields.text, caption);
@@ -108,12 +116,19 @@ export async function runAuthoringUI(page, { directory, fixturePath = shotFixtur
     assert.deepEqual([position.x, position.y, position.z], [0, 0, circle.z]);
     assert.deepEqual(edited.scene.markers.map(marker => marker.time), [1.25]);
 
-    // Make a blank project before importing the saved file, so stale UI cannot pass this check.
+    // Keep a newer local edit. Reopening the downloaded version from a blank
+    // work should preserve both the new edit and the imported copy.
+    const newerName = '本机后续修改';
+    await title.fill(newerName);
+    await title.press('Tab');
     await page.getByRole('button', { name: '我的作品', exact: true }).click();
     await page.getByRole('button', { name: '新建作品' }).click();
     assert.notEqual(await title.inputValue(), original.name);
-    await openProject(page, savedFile);
-    assert.equal(await title.inputValue(), original.name);
+    await openProject(page, savedFile, true);
+    assert.equal(await title.inputValue(), original.name + '（副本）');
+    await page.getByRole('button', { name: '我的作品', exact: true }).click();
+    await page.getByRole('button', { name: '打开作品：' + newerName }).waitFor();
+    await page.getByRole('button', { name: '关闭对话框' }).click();
     await selectObject('文12');
     assert.equal(await field('内容').inputValue(), caption);
     await selectObject('形4');
@@ -138,7 +153,7 @@ export async function runAuthoringUI(page, { directory, fixturePath = shotFixtur
       return video?.readyState >= 1 && !video.seeking && Math.abs(video.currentTime - 1.25) < 1 / 24;
     });
     assert.equal(await page.locator('.tl-timecode').textContent(), '00:01:06');
-    const report = { mode, project: edited.name, rightClickPreserved: true, markerSeconds: 1.25, caption, movie: await inspectMovie(movie) };
+    const report = { mode, project: edited.name, originalPreserved: true, rightClickPreserved: true, markerSeconds: 1.25, caption, movie: await inspectMovie(movie) };
     await writeFile(path.join(directory, 'result.json'), JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify(report));
   } catch (error) {

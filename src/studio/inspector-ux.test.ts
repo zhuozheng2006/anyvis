@@ -42,6 +42,25 @@ describe('ActionInspector UX Enhancements: Arrow Stepping, Reset to Default, LaT
     expect(input.value).toBe('新名字');
   });
 
+  it('preserves hard line breaks while reading and editing imported captions', async () => {
+    const action = createAction('text', { text: '同胚保留连通性\n一圈不能变成两圈' });
+    const onChange = vi.fn();
+    await act(async () => root.render(React.createElement(ActionInspector, { action, actions: [action], fields: ['text'], onChange })));
+    const text = container.querySelector('textarea')!;
+    expect(text.value).toBe(action.fields.text);
+    text.focus();
+    await act(async () => text.blur());
+    expect(onChange).not.toHaveBeenCalled();
+    text.focus();
+    const edited = text.value + '。';
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(text, edited);
+      text.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => text.blur());
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ text: edited });
+  });
+
   it('commits a completed text edit exactly once on Enter', async () => {
     const action = createAction('circle', { name: '旧名字' });
     const onChange = vi.fn();
